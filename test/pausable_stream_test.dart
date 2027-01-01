@@ -1,6 +1,7 @@
 // "Mine spil"-lytteren holder pause bag et åbent spil (#96).
 import 'dart:async';
 
+import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:partners/online/online_service.dart';
@@ -51,10 +52,74 @@ void main() {
     unawaited(sub.cancel());
     await t.pump();
     expect(cancels, 2);
-    // Efter afmelding rører et skift intet.
-    paused.value = true;
+  });
+
+  testWidgets('afmeldt UNDER pausen: intet abonnement genopstår',
+      (WidgetTester t) async {
+    int subs = 0;
+    final ValueNotifier<bool> paused = ValueNotifier<bool>(true);
+    final StreamSubscription<int> sub = pausableStream<int>(() {
+      subs++;
+      return StreamController<int>().stream;
+    }, paused: paused, grace: grace)
+        .listen((_) {});
+    // Begyndte vi på pause, gælder den også — efter grace.
+    await t.pump(grace);
+    unawaited(sub.cancel());
+    await t.pump();
     paused.value = false;
-    expect(subs, 2);
+    expect(subs, 1);
+  });
+
+  testWidgets('på pause fra START: lukkes efter grace', (WidgetTester t) async {
+    int cancels = 0;
+    final StreamSubscription<int> sub = pausableStream<int>(
+            () => StreamController<int>(onCancel: () {
+                  cancels++;
+                }).stream,
+            paused: ValueNotifier<bool>(true),
+            grace: grace)
+        .listen((_) {});
+    await t.pump(grace);
+    expect(cancels, 1);
+    unawaited(sub.cancel());
+    await t.pump();
+  });
+
+  group('resilientStream', () {
+    FirebaseException err(String code) =>
+        FirebaseException(plugin: 'test', code: code);
+
+    test('manglende indeks → den ubundne liste, ingen fejl', () async {
+      expect(
+          await resilientStream<int>(
+            bounded: () => Stream<int>.error(err('failed-precondition')),
+            unbounded: () => Stream<int>.value(7),
+          ).toList(),
+          <int>[7]);
+    });
+
+    test('permission-denied lige efter login → prøver igen', () async {
+      int tries = 0;
+      expect(
+          await resilientStream<int>(
+            bounded: () => ++tries < 3
+                ? Stream<int>.error(err('permission-denied'))
+                : Stream<int>.value(1),
+            unbounded: () => throw 'nej',
+          ).toList(),
+          <int>[1]);
+      expect(tries, 3);
+    });
+
+    test('en vedvarende fejl når skærmen', () {
+      expect(
+          resilientStream<int>(
+            bounded: () => Stream<int>.error(err('permission-denied')),
+            unbounded: () => throw 'nej',
+          ).toList(),
+          throwsA(isA<FirebaseException>()));
+    });
   });
 
   testWidgets('fejl fra kilden når frem', (WidgetTester t) async {

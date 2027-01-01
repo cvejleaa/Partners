@@ -3,7 +3,7 @@
 // træffes på disse tal.
 //
 //   node functions/scripts/count_abandoned.js
-const {openDb, paged} = require("./_guard");
+const {openDb, paged, fail} = require("./_guard");
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -32,7 +32,4 @@ async function main() {
   }
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main().catch(fail);

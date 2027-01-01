@@ -37,6 +37,14 @@ void main() {
       expect(result.map((g) => g.code).toList(), <String>['A', 'B', 'C']);
     });
 
+    test('samme spil i begge lister vises ÉN gang, som afsluttet', () {
+      final result = combineMyGames(
+          <GameSummary>[_g('X', status: 'playing'), _g('Y', status: 'playing')],
+          <GameSummary>[_g('X', status: 'over')]);
+      expect(result.map((g) => '${g.code}:${g.status}'),
+          <String>['Y:playing', 'X:over']);
+    });
+
     test('tom aktiv-liste smider ikke de afsluttede væk', () {
       final result = combineMyGames(<GameSummary>[], <GameSummary>[_g('X')]);
       expect(result.map((g) => g.code), <String>['X']);

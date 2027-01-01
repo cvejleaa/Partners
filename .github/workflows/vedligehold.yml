@@ -11,6 +11,7 @@ on:
         description: "Hvad skal køres?"
         type: choice
         options:
+          - refresh_site_stats
           - backfill_finished_at
           - migrate_emails
           - cleanup_presence

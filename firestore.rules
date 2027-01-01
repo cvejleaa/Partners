@@ -74,6 +74,11 @@ service cloud.firestore {
     // kun slå en adresse op, man allerede kender (get) — aldrig liste dem.
     // Kun kontoen med netop den adresse i sit login-token kan pege den på sig
     // selv, så ingen kan kapre en andens invitationer.
+    //
+    // NAVNGIVET GRÆNSE: adressen behøver ikke være verificeret (appen sender
+    // ingen verifikationsmail). Man kan altså oprette en konto på en fremmed
+    // adresse, der endnu ikke har en — men den ægte ejer kan altid overtage
+    // posten, når kontoen bliver ejerens.
     match /emailIndex/{email} {
       function isMyEmail() {
         return isSignedIn()
@@ -240,9 +245,18 @@ service cloud.firestore {
       // doc'et sendes til alle lyttere ved hver ændring. Et normalt spil har
       // 150-500 poster; 3000 nås aldrig ved ægte spil (~130-300 B pr. post →
       // under 1 MiB), men stopper en klient, der puster loggen op.
+      //
+      // En UÆNDRET log går altid igennem: ellers kunne et spil over loftet
+      // heller ikke få 'seen' skrevet. Og i en LOBBY må loggen slet ikke
+      // ændres: dér må fremmede skrive, og fyldte én den til loftet, blev
+      // værtens første træk afvist for evigt (security-fund, efterprøvet).
       function logWithinLimit() {
         let log = request.resource.data.get('log', []);
-        return log is list && log.size() <= 3000;
+        let was = resource == null ? [] : resource.data.get('log', []);
+        return log is list && (log == was
+          || (log.size() <= 3000
+              && (resource == null
+                  || resource.data.get('status', '') != 'lobby')));
       }
       // ÉT spil må alle indloggede slå op (man skal kunne tiltræde med en
       // kode, før man er medlem). LISTE må man kun sine egne (#66): ellers
@@ -321,6 +335,10 @@ service cloud.firestore {
       // indloggede må læse markørerne; man må kun skrive sit EGET stempel.
       match /presence/{uid} {
         allow read: if isSignedIn();
+        // BEVIDST uden exists() på spillet (#109): det koster én læsning pr.
+        // heartbeat (~800 pr. spil), og læse-kvoten er den, vi rammer først.
+        // Uden det kan man højst lægge sit eget lille stempel under en kode,
+        // der ikke findes; klienten stopper selv, og serveren rydder op.
         // Kun sit EGET stempel, og kun formen {t: <timestamp>} — så et
         // presence-doc hverken kan bloates eller spoofes med et fremtidigt
         // stempel af andre felter.

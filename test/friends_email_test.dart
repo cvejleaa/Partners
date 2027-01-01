@@ -1,6 +1,7 @@
 // E-mails ligger ikke længere i den læsbare profil (#67).
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:fake_cloud_firestore/fake_cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:partners/online/friends_service.dart';
 
@@ -66,4 +67,59 @@ void main() {
         await db.doc('users/u2').get();
     expect(UserRef.fromDoc(d).email, '');
   });
+
+  group('som indlogget bruger', () {
+    late _Signed me;
+    setUp(() => me = _Signed(db));
+
+    test('ensureUserDoc: profilen får navnet, aldrig e-mailen', () async {
+      await me.ensureUserDoc();
+      final Map<String, dynamic> d = (await db.doc('users/mig').get()).data()!;
+      expect(d['displayName'], 'Mig');
+      expect(d.keys, isNot(contains('email')));
+      expect(d.keys, isNot(contains('emailLower')));
+      expect((await db.doc('emailIndex/mig@x.dk').get()).data()?['uid'], 'mig');
+    });
+
+    test('moveOwnEmailIfNeeded: flytter en gammel profil', () async {
+      await db.doc('users/mig').set(<String, dynamic>{'email': 'Mig@x.dk'});
+      await me.moveOwnEmailIfNeeded();
+      expect((await db.doc('users/mig').get()).data(), isEmpty);
+      expect((await db.doc('emailIndex/mig@x.dk').get()).exists, isTrue);
+    });
+
+    test('søgning: begyndelsen af et navn, hele e-mailen — aldrig mig selv',
+        () async {
+      await db.doc('users/a').set(<String, dynamic>{
+        'displayName': 'Anna',
+        'displayNameLower': 'anna',
+      });
+      await db.doc('emailIndex/anna@x.dk').set(<String, dynamic>{'uid': 'a'});
+      await me.ensureUserDoc();
+      Future<List<String>> ids(String q) async =>
+          <String>[for (final UserRef u in await me.searchUsers(q)) u.uid];
+      expect(await ids('an'), <String>['a']);
+      expect(await ids('Anna@x.dk'), <String>['a']);
+      expect(await ids('anna@'), isEmpty);
+      expect(await ids('mi'), isEmpty);
+      expect(await ids('mig@x.dk'), isEmpty);
+    });
+  });
+}
+
+class _Signed extends FriendsService {
+  _Signed(FirebaseFirestore db) : super(db: db);
+  @override
+  User? get currentUser => _User();
+}
+
+class _User extends Fake implements User {
+  @override
+  String get uid => 'mig';
+  @override
+  String? get email => 'Mig@x.dk';
+  @override
+  String? get displayName => 'Mig';
+  @override
+  String? get photoURL => null;
 }

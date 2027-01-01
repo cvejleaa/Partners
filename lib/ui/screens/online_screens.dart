@@ -667,7 +667,7 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
         : deleteModeFor(
             hostUid: rawDoc['hostUid'] as String?,
             myUid: svc.uid,
-            isAdmin: isAdmin(FirebaseAuth.instance.currentUser),
+            isAdmin: isAdmin(svc.currentUser),
             status: rawDoc['status'] as String?);
     return Scaffold(
       appBar: AppBar(

@@ -47,6 +47,8 @@ void main() {
       expect(beats, 1);
       t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await t.pump(kPresenceInterval);
+      expect(beats, 1, reason: 'hidden (skjult fane) er også væk');
       t.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await t.pump(kPresenceInterval * 2);
       expect(beats, 1);
@@ -58,7 +60,7 @@ void main() {
       h.dispose();
     });
 
-    testWidgets('end(): et slettet/afsluttet spil stemples aldrig igen',
+    testWidgets('end(): et slettet spil stemples aldrig igen',
         (WidgetTester t) async {
       int beats = 0;
       final PresenceHeartbeat h =

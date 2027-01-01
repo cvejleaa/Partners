@@ -106,6 +106,41 @@ final myGamesProvider = StreamProvider.autoDispose<List<GameSummary>>((ref) {
   return ref.read(onlineServiceProvider).myGamesFor(user.uid);
 });
 
+/// [bounded] med genforsøg, og [unbounded] hvis indekset mangler. Kernen i
+/// [OnlineService.myGamesFor].
+Stream<T> resilientStream<T>({
+  required Stream<T> Function() bounded,
+  required Stream<T> Function() unbounded,
+}) async* {
+  int attempt = 0;
+  while (true) {
+    try {
+      // `await for`, IKKE `yield*`: yield* sender en fejl direkte videre til
+      // skærmen uden om catch herunder, så hverken genforsøget eller
+      // indeks-faldet tilbage nogensinde kørte.
+      await for (final T value in bounded()) {
+        yield value;
+      }
+      return; // snapshots() afsluttes normalt aldrig.
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied' && attempt < 3) {
+        attempt++;
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        continue; // forbigående lige efter login — abonnér igen.
+      }
+      if (e.code == 'failed-precondition') {
+        // Det sammensatte indeks (members, status, finishedAt) findes endnu
+        // ikke/er ikke færdigbygget — `firebase deploy` opretter indekset, men
+        // BYGNINGEN sker asynkront efter deploy. Samme data, bare uden
+        // 14-dages-afgrænsningen. Næste abonnement prøver indekset igen.
+        yield* unbounded();
+        return;
+      }
+      rethrow;
+    }
+  }
+}
+
 /// Er et online-spil åbent ovenpå listen? Følger [openOnlineGameCode].
 final ValueNotifier<bool> gameIsOpen = () {
   final ValueNotifier<bool> n =
@@ -141,11 +176,19 @@ List<GameSummary> archiveOf(List<GameSummary> all) {
 /// til visningslisten — ren funktion (ingen Firestore), så selve
 /// sammenlægningen kan unit-testes uden emulator. Rækkefølgen her er
 /// ligegyldig: [archiveOf]/UI-laget sorterer og filtrerer selv videre.
+///
+/// Den afsluttede udgave vinder: slutter et spil, mens den aktive lytter holder
+/// pause (#96), står den gamle "i gang"-kopi der stadig et øjeblik, og spillet
+/// ville ellers stå på listen to gange.
 List<GameSummary> combineMyGames(
   List<GameSummary> active,
   List<GameSummary> recentlyOver,
 ) =>
-    <GameSummary>[...active, ...recentlyOver];
+    <GameSummary>[
+      for (final GameSummary g in active)
+        if (!recentlyOver.any((GameSummary o) => o.code == g.code)) g,
+      ...recentlyOver,
+    ];
 
 class GameSummary {
   GameSummary(this.code, this.hostName, this.status, this.playerNames,
@@ -701,15 +744,20 @@ const Duration kPresenceInterval = Duration(seconds: 12);
 final HeuristicAi onlineAi = HeuristicAi();
 
 class OnlineService {
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  FirebaseFirestore get _db => firestore;
+  OnlineService({FirebaseFirestore? db}) : _dbOverride = db;
+
+  /// Kun sat i test.
+  final FirebaseFirestore? _dbOverride;
+
+  FirebaseAuth get _auth => FirebaseAuth.instance;
+  FirebaseFirestore get _db => _dbOverride ?? firestore;
 
   CollectionReference<Map<String, dynamic>> get _games => _db.collection('games');
   CollectionReference<Map<String, dynamic>> get _users => _db.collection('users');
 
   Stream<User?> authChanges() => _auth.authStateChanges();
   User? get currentUser => _auth.currentUser;
-  String? get uid => _auth.currentUser?.uid;
+  String? get uid => currentUser?.uid;
 
   // -------------------------------------------------------------------------
   // Auth + profil
@@ -1106,38 +1154,10 @@ class OnlineService {
   /// propageret til lytteren. Da et fejlet snapshot-listen ellers terminerer
   /// strømmen (og fejlen bliver hængende på skærmen), prøver vi et par gange
   /// igen med kort pause, før en ægte fejl får lov at boble op.
-  Stream<List<GameSummary>> myGamesFor(String uid) async* {
-    int attempt = 0;
-    while (true) {
-      try {
-        // `await for`, IKKE `yield*`: yield* sender en fejl direkte videre
-        // til skærmen uden om catch herunder, så hverken genforsøget eller
-        // indeks-faldet tilbage nogensinde kørte.
-        await for (final List<GameSummary> games in _myGamesBounded(uid)) {
-          yield games;
-        }
-        return; // snapshots() afsluttes normalt aldrig.
-      } on FirebaseException catch (e) {
-        if (e.code == 'permission-denied' && attempt < 3) {
-          attempt++;
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          continue; // forbigående lige efter login — abonnér igen.
-        }
-        if (e.code == 'failed-precondition') {
-          // Det sammensatte indeks (members, status, finishedAt) findes
-          // endnu ikke/er ikke færdigbygget — `firebase deploy` opretter
-          // indekset, men BYGNINGEN sker asynkront efter deploy. Fald
-          // tilbage til den gamle, ubundne forespørgsel (samme data, bare
-          // uden 14-dages-afgrænsningen), så "Mine spil" ikke går i stykker
-          // i det vindue. Selvhelbredende: næste gang skærmen abonnerer
-          // (fx efter et app-genstart), er indekset typisk klart.
-          yield* _myGamesUnbounded(uid);
-          return;
-        }
-        rethrow;
-      }
-    }
-  }
+  Stream<List<GameSummary>> myGamesFor(String uid) => resilientStream(
+        bounded: () => _myGamesBounded(uid),
+        unbounded: () => _myGamesUnbounded(uid),
+      );
 
   /// Hvor langt tilbage AFSLUTTEDE spil vises i "Mine spil"-arkivet.
   /// Aktive spil (lobby/playing) er uberørt — de er i forvejen få og

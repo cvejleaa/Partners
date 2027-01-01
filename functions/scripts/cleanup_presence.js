@@ -4,7 +4,7 @@
 //
 //   node functions/scripts/cleanup_presence.js                     (tør-kørsel)
 //   node functions/scripts/cleanup_presence.js --apply --project=<id>
-const {openDb} = require("./_guard");
+const {openDb, fail} = require("./_guard");
 
 async function main() {
   const {db, apply} = openDb();
@@ -30,7 +30,4 @@ async function main() {
   console.log(apply ? "Slettet." : "TØR-KØRSEL — intet slettet.");
 }
 
-main().catch((e) => {
-  console.error(e);
-  process.exit(1);
-});
+main().catch(fail);

@@ -18,14 +18,18 @@ void main() {
   });
 
   Future<void> game(String code, int day,
-      {int hands = 10, int winner = 0, String? mode, bool dated = true}) {
+      {int hands = 10,
+      int winner = 0,
+      String? mode,
+      bool dated = true,
+      String vid = 'classic'}) {
     final Timestamp t = Timestamp(86400 * day, 123456000);
     return db.collection('games').doc(code).set(<String, dynamic>{
       'status': 'over',
       'uids': <String?>[me, 'b', 'c', 'd'],
       'names': <String>['Mig', 'B', 'C', 'D'],
       'winningTeamIndex': winner,
-      'state': <String, dynamic>{'hn': hands, 'vid': 'classic'},
+      'state': <String, dynamic>{'hn': hands, 'vid': vid},
       'hostUid': me,
       'cardRules': CardRules.defaults().toJson(),
       'log': <dynamic>[],
@@ -94,6 +98,33 @@ void main() {
     expect(fresh.records, isNotEmpty, reason: 'ellers beviser det intet');
   });
 
+  test('ankeret er variantens, ikke det samlede, og mærket opløses', () async {
+    await game('K1', 1);
+    await game('K2', 2);
+    await game('P1', 3, vid: 'p25', hands: 5);
+    await repo.recomputeAndSaveOwn(me);
+    repo.fullHistoryReads = 0;
+    final GameReport r =
+        await repo.recordsForGame(me, 'P1', labelFor: (_) => 'MÆRKE');
+    expect(repo.fullHistoryReads, 0);
+    expect(r.anchor?.gamesPlayed, 1);
+    expect(r.records.map((GameRecord x) => x.message).join(),
+        contains('MÆRKE'));
+  });
+
+  test('cachen siger 0 spil, men er FORÆLDET → spillet findes alligevel',
+      () async {
+    await game('AI1', 1, mode: 'ai');
+    await repo.recomputeAndSaveOwn(me);
+    await game('G1', 2, hands: 6);
+    await db.doc('userStats/$me').update(
+        <String, dynamic>{'staleSince': Timestamp(1, 0)});
+    expect((await repo.lastGameStatsFor(me))?.stats.shortestWin, 6);
+    // Et doc uden cursor (kun markøren, skrevet af serveren) tæller heller ikke.
+    await db.doc('userStats/$me').set(<String, dynamic>{'gamesPlayed': 0});
+    expect((await repo.lastGameStatsFor(me))?.stats.shortestWin, 6);
+  });
+
   test('ÆLDRE rapport bruger ikke cachen — den viser tallene fra dengang',
       () async {
     await game('G1', 1, hands: 2);
@@ -112,5 +143,6 @@ void main() {
     expect((await repo.recordsForGame(me, 'NEJ')).anchor, isNull);
     expect((await repo.recordsForGame(me, 'AI1')).anchor, isNull);
     expect((await repo.recordsForGame('z', 'G1')).anchor, isNull);
+    expect(repo.fullHistoryReads, 0, reason: 'afvist FØR det dyre kald');
   });
 }

@@ -124,14 +124,15 @@ class FriendsService {
 
   CollectionReference<Map<String, dynamic>> get _users => _db.collection('users');
 
-  String? get _uid => _auth.currentUser?.uid;
+  User? get currentUser => _auth.currentUser;
+  String? get _uid => currentUser?.uid;
 
   /// Sørg for at den aktuelle brugers profil-doc findes/er opdateret. Skriver
   /// navnet i den læsbare profil og e-mailen i `emailIndex` (#67), så søgning
   /// på begge virker. Fejler stille — login skal stadig kunne
   /// gennemføres selv hvis Firestore-skriv slår fejl (offline, regler osv.).
   Future<void> ensureUserDoc() async {
-    final user = _auth.currentUser;
+    final user = currentUser;
     if (user == null) return;
     final email = user.email ?? '';
     final name = (user.displayName ?? '').isNotEmpty
@@ -173,7 +174,7 @@ class FriendsService {
   /// Ved app-start: flyt min e-mail, hvis min profil stadig bærer den fra før
   /// #67. Ét dokument-læs; skriver kun den ene gang.
   Future<void> moveOwnEmailIfNeeded() async {
-    final User? user = _auth.currentUser;
+    final User? user = currentUser;
     if (user == null) return;
     final Map<String, dynamic>? d = (await _users.doc(user.uid).get()).data();
     if (d == null ||
@@ -187,8 +188,14 @@ class FriendsService {
   Future<UserRef?> findByEmail(String email) async {
     final String key = email.trim().toLowerCase();
     if (!looksLikeEmail(key)) return null;
-    final hit = await _db.collection('emailIndex').doc(key).get();
-    final String? uid = hit.data()?['uid'] as String?;
+    String? uid;
+    try {
+      final hit = await _db.collection('emailIndex').doc(key).get();
+      uid = hit.data()?['uid'] as String?;
+    } on FirebaseException catch (e) {
+      // Reglerne rulles ud lidt efter appen; indtil da gælder den gamle vej.
+      if (e.code != 'permission-denied') rethrow;
+    }
     if (uid != null) {
       final profile = await _users.doc(uid).get();
       if (profile.exists) return UserRef.fromDoc(profile, email: key);
@@ -271,7 +278,7 @@ class FriendsService {
   /// `inbox`-subcollection. Bruger auto-id så flere invitationer ikke skriver
   /// oven i hinanden.
   Future<void> sendGameInvite(String toUid, String gameCode) async {
-    final user = _auth.currentUser;
+    final user = currentUser;
     if (user == null) throw 'Du er ikke logget ind';
     final rawName = (user.displayName ?? '').isNotEmpty
         ? user.displayName!

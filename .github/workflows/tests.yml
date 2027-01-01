@@ -65,3 +65,10 @@ jobs:
       - name: Firestore-regeltests (emulator)
         # Angriber firestore.rules i emulatoren (@firebase/rules-unit-testing).
         run: npm run test:rules
+
+      - name: Backend-scripts mod emulatoren
+        # Scripts i functions/scripts skriver i produktionsdata (Vedligehold-
+        # workflowet) — de skal være kørt, ikke kun læst.
+        run: |
+          npm --prefix functions install
+          npm run test:backend

@@ -16,7 +16,7 @@ bool appVisible() {
 ///
 /// Stempler KUN når appen er synlig: en fraværende spiller (fx en Android-PWA
 /// i baggrunden) skal se "væk" ud og have sin push. Stopper for altid, når
-/// spillet er slettet eller slut ([end], #109) — ellers skriver en glemt fane
+/// spillet er slettet ([end], #109) — ellers skriver en glemt fane
 /// 300 gange i timen på et spil, der ikke findes.
 class PresenceHeartbeat {
   PresenceHeartbeat({

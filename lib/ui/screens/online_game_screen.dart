@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -341,7 +340,7 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
         : deleteModeFor(
             hostUid: rawDoc['hostUid'] as String?,
             myUid: _svc.uid,
-            isAdmin: isAdmin(FirebaseAuth.instance.currentUser),
+            isAdmin: isAdmin(_svc.currentUser),
             status: rawDoc['status'] as String?);
     return Scaffold(
       backgroundColor: variant.tableColor,
@@ -411,7 +410,6 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
           final int mySeat = uids.indexOf(myUid);
           final bool isHost = d['hostUid'] == myUid;
           _seatUids = uids;
-          if (state.winningTeamIndex != null) _heartbeat.end();
           _isHost = isHost; // så heartbeat-timeren kun rebuild'er hos værten (#11)
           final log = (d['log'] as List? ?? <dynamic>[]);
           final lastByPlayer = _updateLastByPlayer(log);
@@ -551,9 +549,8 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
                     spectatorNote: mySeat >= 0
                         ? null
                         : spectatorNote(
-                            account: FirebaseAuth.instance.currentUser?.email,
-                            myName: FirebaseAuth
-                                .instance.currentUser?.displayName,
+                            account: _svc.currentUser?.email,
+                            myName: _svc.currentUser?.displayName,
                             myUid: myUid,
                             seatedNames: <String>[
                               for (int i = 0;

@@ -461,6 +461,7 @@ class StatsRepository {
   }
 
   static const int _kLatestPage = 5;
+  static const int _kLatestNextPages = 50;
 
   /// Brugerens nyeste spil, der tæller i statistikken — uden at hente hele
   /// historikken (#114). Læses i små sider, for de nyeste kan være solospil,
@@ -482,10 +483,11 @@ class StatsRepository {
           .where('uids', arrayContains: uid)
           .orderBy('finishedAt', descending: true);
       DocumentSnapshot<Map<String, dynamic>>? after;
+      int size = _kLatestPage;
       while (true) {
         final page =
             await (after == null ? query : query.startAfterDocument(after))
-                .limit(_kLatestPage)
+                .limit(size)
                 .get();
         for (final d in page.docs) {
           final Map<String, dynamic> g = <String, dynamic>{
@@ -494,7 +496,8 @@ class StatsRepository {
           };
           if (g['status'] == 'over' && countsInStats(g)) return g;
         }
-        if (page.docs.length < _kLatestPage) break;
+        if (page.docs.length < size) break;
+        size = _kLatestNextPages;
         after = page.docs.last;
       }
     } on FirebaseException catch (e) {

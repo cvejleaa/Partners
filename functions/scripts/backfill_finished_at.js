@@ -45,7 +45,9 @@
 // OOM'er eller laver én kæmpe fakturering på en stor kollektion.
 
 const {initializeApp, getApp} = require("firebase-admin/app");
-const {getFirestore, Timestamp} = require("firebase-admin/firestore");
+const {getFirestore, Timestamp, FieldValue} = require("firebase-admin/firestore");
+
+const {staleTargets} = require("../game_over");
 
 const APPLY = process.argv.includes("--apply");
 const PROJECT_ARG = process.argv.find((a) => a.startsWith("--project="));
@@ -124,7 +126,21 @@ async function main() {
       // merge:true — rører KUN finishedAt, ingen risiko for at ødelægge
       // andre felter (samme forsigtighedsprincip som onGameTurns
       // staleSince-markering).
-      await d.ref.set({finishedAt}, {merge: true});
+      //
+      // Deltagernes statistik-cursor nulstilles I SAMME batch: spillet er
+      // allerede talt med (bootstrap'en taeller ogsaa spil uden finishedAt),
+      // men faar nu en dato EFTER cursoren og ville blive talt IGEN
+      // (QC-fund). Uden cursor taeller klienten alt forfra ved naeste
+      // app-start; staleSince faar den til det.
+      const batch = db.batch();
+      batch.set(d.ref, {finishedAt}, {merge: true});
+      for (const uid of staleTargets(d.data())) {
+        batch.set(db.collection("userStats").doc(uid), {
+          lastCountedFinishedAt: FieldValue.delete(),
+          staleSince: FieldValue.serverTimestamp(),
+        }, {merge: true});
+      }
+      await batch.commit();
       ok++;
     } catch (e) {
       failed++;
@@ -135,6 +151,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error(e);
+  // Se fail() i _guard.js: loggen kan vaere offentlig.
+  console.error(process.env.GITHUB_ACTIONS ? `FEJL: ${e.code || e.name}` : e);
   process.exit(1);
 });
