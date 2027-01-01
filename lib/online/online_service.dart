@@ -22,6 +22,8 @@ import '../models/playing_card.dart';
 import '../models/variant_config.dart';
 import 'friends_service.dart';
 import 'lobby_seats.dart';
+import 'pausable_stream.dart';
+import 'push_service.dart' show openOnlineGameCode;
 import 'serialize.dart';
 
 /// Navnet på Firestore-databasen i projekt partners-8d4aa.
@@ -59,7 +61,11 @@ final myProfileProvider =
 });
 
 /// Live-stream af ét online-spil.
-final gameStreamProvider = StreamProvider.family<
+///
+/// autoDispose (#101): uden den levede lytteren videre efter skærmen var
+/// lukket, og et forladt spil blev ved med at koste læsninger resten af
+/// sessionen. Gælder også [presenceStreamProvider].
+final gameStreamProvider = StreamProvider.autoDispose.family<
     DocumentSnapshot<Map<String, dynamic>>, String>(
   (ref, code) => ref.read(onlineServiceProvider).watch(code),
 );
@@ -68,11 +74,11 @@ final gameStreamProvider = StreamProvider.family<
 /// (epoch) for seneste heartbeat.
 ///
 /// Presence ligger i subcollection `games/{code}/presence/{uid}`, IKKE i selve
-/// spil-dokumentet. Derfor trigger de hyppige heartbeats (hver ~7s pr. spiller)
+/// spil-dokumentet. Derfor trigger de hyppige heartbeats ([kPresenceInterval])
 /// hverken `onGameTurn` (Cloud Function på `games/{code}`) eller et snapshot på
 /// [gameStreamProvider] — kun denne lette, separate stream opdateres.
 final presenceStreamProvider =
-    StreamProvider.family<Map<String, int>, String>(
+    StreamProvider.autoDispose.family<Map<String, int>, String>(
   (ref, code) => ref.read(onlineServiceProvider).presenceStream(code),
 );
 
@@ -83,13 +89,79 @@ final presenceStreamProvider =
 /// et abonnement, der startede før token'et var propageret, få et forbigående
 /// `permission-denied` ved allerførste snapshot — det var årsagen til
 /// "Missing or insufficient permissions" lige efter login.
-final myGamesProvider = StreamProvider<List<GameSummary>>((ref) {
+///
+/// Lytteren lukkes, når ingen skærm har brugt den i [kMyGamesKeepAlive] (#101)
+/// — ikke straks, for en tur til forsiden og tilbage ville så læse hele listen
+/// forfra.
+final myGamesProvider = StreamProvider.autoDispose<List<GameSummary>>((ref) {
+  final KeepAliveLink link = ref.keepAlive();
+  Timer? close;
+  ref.onCancel(() => close = Timer(kMyGamesKeepAlive, link.close));
+  ref.onResume(() => close?.cancel());
+  ref.onDispose(() => close?.cancel());
   final User? user = ref.watch(authStateProvider).valueOrNull;
   if (user == null) {
     return Stream<List<GameSummary>>.value(const <GameSummary>[]);
   }
   return ref.read(onlineServiceProvider).myGamesFor(user.uid);
 });
+
+/// En ny spilkode: 6 tegn uden 0/O og 1/I, så den kan læses højt.
+///
+/// Koden er det eneste, der holder en fremmed ude af et spil: enhver indlogget
+/// må slå ÉT spil op på den. Med 4 tegn (ca. 1 mio. koder) kunne alle prøves af
+/// på få timer; 6 tegn giver ca. 1 mia. Derfor også [Random.secure] — en
+/// almindelig [Random] kan forudsiges. Gamle spil beholder deres kode.
+String newGameCode() {
+  const String chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  final Random r = Random.secure();
+  return List<String>.generate(6, (_) => chars[r.nextInt(chars.length)])
+      .join();
+}
+
+/// [bounded] med genforsøg, og [unbounded] hvis indekset mangler. Kernen i
+/// [OnlineService.myGamesFor].
+Stream<T> resilientStream<T>({
+  required Stream<T> Function() bounded,
+  required Stream<T> Function() unbounded,
+}) async* {
+  int attempt = 0;
+  while (true) {
+    try {
+      // `await for`, IKKE `yield*`: yield* sender en fejl direkte videre til
+      // skærmen uden om catch herunder, så hverken genforsøget eller
+      // indeks-faldet tilbage nogensinde kørte.
+      await for (final T value in bounded()) {
+        yield value;
+      }
+      return; // snapshots() afsluttes normalt aldrig.
+    } on FirebaseException catch (e) {
+      if (e.code == 'permission-denied' && attempt < 3) {
+        attempt++;
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        continue; // forbigående lige efter login — abonnér igen.
+      }
+      if (e.code == 'failed-precondition') {
+        // Det sammensatte indeks (members, status, finishedAt) findes endnu
+        // ikke/er ikke færdigbygget — `firebase deploy` opretter indekset, men
+        // BYGNINGEN sker asynkront efter deploy. Samme data, bare uden
+        // 14-dages-afgrænsningen. Næste abonnement prøver indekset igen.
+        yield* unbounded();
+        return;
+      }
+      rethrow;
+    }
+  }
+}
+
+/// Er et online-spil åbent ovenpå listen? Følger [openOnlineGameCode].
+final ValueNotifier<bool> gameIsOpen = () {
+  final ValueNotifier<bool> n =
+      ValueNotifier<bool>(openOnlineGameCode.value != null);
+  openOnlineGameCode
+      .addListener(() => n.value = openOnlineGameCode.value != null);
+  return n;
+}();
 
 /// Vandt sædet [mySeat] for hold [winningTeamIndex]? Ren funktion — makkerne
 /// sidder diagonalt (plads 0+2 = hold 0, plads 1+3 = hold 1). Null når det
@@ -117,11 +189,19 @@ List<GameSummary> archiveOf(List<GameSummary> all) {
 /// til visningslisten — ren funktion (ingen Firestore), så selve
 /// sammenlægningen kan unit-testes uden emulator. Rækkefølgen her er
 /// ligegyldig: [archiveOf]/UI-laget sorterer og filtrerer selv videre.
+///
+/// Den afsluttede udgave vinder: slutter et spil, mens den aktive lytter holder
+/// pause (#96), står den gamle "i gang"-kopi der stadig et øjeblik, og spillet
+/// ville ellers stå på listen to gange.
 List<GameSummary> combineMyGames(
   List<GameSummary> active,
   List<GameSummary> recentlyOver,
 ) =>
-    <GameSummary>[...active, ...recentlyOver];
+    <GameSummary>[
+      for (final GameSummary g in active)
+        if (!recentlyOver.any((GameSummary o) => o.code == g.code)) g,
+      ...recentlyOver,
+    ];
 
 class GameSummary {
   GameSummary(this.code, this.hostName, this.status, this.playerNames,
@@ -660,28 +740,37 @@ String durationLabel(Duration d) {
   return 'under 1 min';
 }
 
+/// Hvor længe "Mine spil"-lytteren lever, efter at skærmen er lukket — og hvor
+/// længe et spil skal have været åbent ovenpå, før den sættes på pause (#96).
+const Duration kMyGamesKeepAlive = Duration(minutes: 2);
+
 /// Hvor ofte en aktiv klient opdaterer sit "presence"-stempel. Bruges kun til
 /// (a) "online"-markøren pr. sæde i UI'en og (b) AI-overtagelse efter
-/// [kAiTakeoverTimeout] (35s) — "din tur"-push sendes i dag ubetinget ved
-/// hvert tur-skift uden at kigge på presence (se onGameTurn i functions),
-/// så intervallet behøver IKKE være kortere end det. 12s giver stadig ~3
-/// udeblevne heartbeats af margin før AI-overtagelse (mod 5 ved 7s), mens det
-/// skærer presence-writes/reads med knap 40% (forbrugs-fund #19/#50).
+/// [kAiTakeoverTimeout]. Serveren bruger desuden stemplet til at springe
+/// byttefase-push over for dem, der sidder i spillet (PRESENT_WINDOW_MS i
+/// functions/game_turn.js); "din tur"-push sendes altid, og dér MÅLES presence
+/// kun. Tre udeblevne heartbeats er margin nok før AI-overtagelse
+/// (forbrugs-fund #19/#50).
 const Duration kPresenceInterval = Duration(seconds: 12);
 
 /// Heuristisk AI til at drive computer-pladser fra værtens enhed.
 final HeuristicAi onlineAi = HeuristicAi();
 
 class OnlineService {
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  FirebaseFirestore get _db => firestore;
+  OnlineService({FirebaseFirestore? db}) : _dbOverride = db;
+
+  /// Kun sat i test.
+  final FirebaseFirestore? _dbOverride;
+
+  FirebaseAuth get _auth => FirebaseAuth.instance;
+  FirebaseFirestore get _db => _dbOverride ?? firestore;
 
   CollectionReference<Map<String, dynamic>> get _games => _db.collection('games');
   CollectionReference<Map<String, dynamic>> get _users => _db.collection('users');
 
   Stream<User?> authChanges() => _auth.authStateChanges();
   User? get currentUser => _auth.currentUser;
-  String? get uid => _auth.currentUser?.uid;
+  String? get uid => currentUser?.uid;
 
   // -------------------------------------------------------------------------
   // Auth + profil
@@ -693,8 +782,7 @@ class OnlineService {
     final user = cred.user!;
     try {
       await user.updateDisplayName(displayName.trim());
-      await _writeProfile(user.uid,
-          displayName: displayName.trim(), email: email.trim());
+      await _writeProfile(user.uid, displayName: displayName.trim());
       // Sørg for at de søgbare felter også er sat på den nye bruger.
       try {
         await FriendsService().ensureUserDoc();
@@ -734,7 +822,7 @@ class OnlineService {
       final name = (user.displayName ?? '').isNotEmpty
           ? user.displayName!
           : (email.isNotEmpty ? email.split('@').first : 'Spiller');
-      await _writeProfile(user.uid, displayName: name, email: email);
+      await _writeProfile(user.uid, displayName: name);
     }
     // Sørg også for at de søgbare felter (email, displayNameLower osv.) er
     // friske, så venne-søgning kan finde brugeren. Fejler stille.
@@ -746,12 +834,10 @@ class OnlineService {
   }
 
   Future<void> _writeProfile(String uid,
-      {required String displayName, required String email}) async {
+      {required String displayName}) async {
     await _users.doc(uid).set(<String, dynamic>{
       'displayName': displayName,
       'displayNameLower': displayName.toLowerCase(),
-      'email': email,
-      'emailLower': email.toLowerCase(),
       'updatedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));
   }
@@ -810,27 +896,15 @@ class OnlineService {
 
   /// Slå en oprettet spiller op via email. Returnerer {uid, displayName}.
   Future<Map<String, String>?> findUserByEmail(String email) async {
-    final q = await _users
-        .where('emailLower', isEqualTo: email.trim().toLowerCase())
-        .limit(1)
-        .get();
-    if (q.docs.isEmpty) return null;
-    final d = q.docs.first;
-    return <String, String>{
-      'uid': d.id,
-      'displayName': (d.data()['displayName'] as String?) ?? 'Spiller',
-    };
+    final UserRef? u = await FriendsService().findByEmail(email);
+    return u == null
+        ? null
+        : <String, String>{'uid': u.uid, 'displayName': u.displayName};
   }
 
   // -------------------------------------------------------------------------
   // Spil: opret / invitér / join / start
   // -------------------------------------------------------------------------
-
-  String _genCode() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final r = Random();
-    return List.generate(4, (_) => chars[r.nextInt(chars.length)]).join();
-  }
 
   /// Standard-paletten (rød, blå, grøn, gul).
   static const List<int> kPalette = kLobbyPalette;
@@ -864,7 +938,7 @@ class OnlineService {
   }) async {
     final uid = _auth.currentUser!.uid;
     final name = await myDisplayName();
-    final code = _genCode();
+    final code = newGameCode();
     // Læs den autoritative kort-konfiguration direkte fra Firestore i stedet
     // for at stole på den lokale [cardRulesProvider]. Provideren starter med
     // defaults og loader async, så hvis værten opretter et spil før loaden er
@@ -1087,33 +1161,10 @@ class OnlineService {
   /// propageret til lytteren. Da et fejlet snapshot-listen ellers terminerer
   /// strømmen (og fejlen bliver hængende på skærmen), prøver vi et par gange
   /// igen med kort pause, før en ægte fejl får lov at boble op.
-  Stream<List<GameSummary>> myGamesFor(String uid) async* {
-    int attempt = 0;
-    while (true) {
-      try {
-        yield* _myGamesBounded(uid);
-        return; // snapshots() afsluttes normalt aldrig.
-      } on FirebaseException catch (e) {
-        if (e.code == 'permission-denied' && attempt < 3) {
-          attempt++;
-          await Future<void>.delayed(const Duration(milliseconds: 400));
-          continue; // forbigående lige efter login — abonnér igen.
-        }
-        if (e.code == 'failed-precondition') {
-          // Det sammensatte indeks (members, status, finishedAt) findes
-          // endnu ikke/er ikke færdigbygget — `firebase deploy` opretter
-          // indekset, men BYGNINGEN sker asynkront efter deploy. Fald
-          // tilbage til den gamle, ubundne forespørgsel (samme data, bare
-          // uden 14-dages-afgrænsningen), så "Mine spil" ikke går i stykker
-          // i det vindue. Selvhelbredende: næste gang skærmen abonnerer
-          // (fx efter et app-genstart), er indekset typisk klart.
-          yield* _myGamesUnbounded(uid);
-          return;
-        }
-        rethrow;
-      }
-    }
-  }
+  Stream<List<GameSummary>> myGamesFor(String uid) => resilientStream(
+        bounded: () => _myGamesBounded(uid),
+        unbounded: () => _myGamesUnbounded(uid),
+      );
 
   /// Hvor langt tilbage AFSLUTTEDE spil vises i "Mine spil"-arkivet.
   /// Aktive spil (lobby/playing) er uberørt — de er i forvejen få og
@@ -1141,10 +1192,9 @@ class OnlineService {
   Stream<List<GameSummary>> _myGamesBounded(String uid) {
     final Timestamp cutoff = Timestamp.fromDate(
         DateTime.now().toUtc().subtract(kMyGamesArchiveWindow));
-    final Stream<QuerySnapshot<Map<String, dynamic>>> activeStream = _games
+    final Query<Map<String, dynamic>> activeQuery = _games
         .where('members', arrayContains: uid)
-        .where('status', whereIn: <String>['lobby', 'playing'])
-        .snapshots();
+        .where('status', whereIn: <String>['lobby', 'playing']);
     final Stream<QuerySnapshot<Map<String, dynamic>>> recentlyOverStream =
         _games
             .where('members', arrayContains: uid)
@@ -1169,7 +1219,12 @@ class OnlineService {
       ));
     }
 
-    final subA = activeStream.listen((s) {
+    // Mens et spil er åbent ovenpå listen, ville hvert træk ellers blive
+    // leveret to gange: til spilskærmen og hertil (#96). De afsluttede spil
+    // ændrer sig ikke undervejs og behøver ingen pause.
+    final subA = pausableStream(activeQuery.snapshots,
+            paused: gameIsOpen, grace: kMyGamesKeepAlive)
+        .listen((s) {
       active = s;
       emit();
     }, onError: controller.addError);
@@ -1333,7 +1388,7 @@ class OnlineService {
   /// Opdater brugerens tilstedeværelses-stempel (heartbeat). Fejler stille.
   ///
   /// Skriver til subcollection `games/{code}/presence/{uid}` — IKKE til selve
-  /// spil-dokumentet. Så en heartbeat hver ~7s pr. spiller trigger hverken
+  /// spil-dokumentet. Så et heartbeat hvert [kPresenceInterval] pr. spiller trigger hverken
   /// `onGameTurn` (Cloud Function på `games/{code}`) eller et snapshot på
   /// spil-state'en. Det var den største kilde til unødige Cloud Function-
   /// invocations og rebuilds (forbrugs-fund #4).

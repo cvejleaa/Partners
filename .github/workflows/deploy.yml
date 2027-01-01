@@ -107,6 +107,15 @@ jobs:
           BUILD_TAG="${GITHUB_SHA:0:7}"
           flutter build web --release --base-href "/" \
             --dart-define=BUILD_TAG="$BUILD_TAG"
+          # CanvasKit hentes fra gstatic.com (buildConfig uden
+          # useLocalCanvasKit), så de lokale ~28 MB wasm pr. release bruges
+          # ikke (#115). Slået bootstrap'en om til lokal CanvasKit, beholdes
+          # mappen. E2e nedenfor kører mod netop dette bundt.
+          if grep -q '"useLocalCanvasKit":true' build/web/flutter_bootstrap.js; then
+            echo "::notice::Lokal CanvasKit er slået til — mappen beholdes."
+          else
+            rm -rf build/web/canvaskit
+          fi
 
       - name: Mål web-bundle-størrelse
         # Sporing af bundle-vækst over tid (#7). Vi undgår `--analyze-size` (som
@@ -180,6 +189,13 @@ jobs:
         # installation og deploy-trinnene, så en rød regel-test fejler hurtigt og
         # springer udrulningen over.
         run: npm run test:rules
+
+      - name: Backend-scripts mod emulatoren
+        # Scripts i functions/scripts skriver i produktionsdata (Vedligehold-
+        # workflowet) — de skal være kørt, ikke kun læst.
+        run: |
+          npm --prefix functions install
+          npm run test:backend
 
       - name: Install Playwright-browser
         run: npx playwright install --with-deps chromium
@@ -315,11 +331,11 @@ jobs:
       - name: Advar hvis Cloud Functions-deploy fejlede
         if: steps.functions_deploy.outcome == 'failure'
         run: |
-          echo "::warning title=Cloud Functions-deploy fejlede::Push-funktionen (onInboxCreate) blev IKKE deployet. Ved et førstegangs-deploy kan det være en transient service-agent-fejl — kør workflow'et igen. Ellers tjek functions/index.js og IAM."
+          echo "::warning title=Cloud Functions-deploy fejlede::Push (onInboxCreate/onGameTurn) og site-tallene (onGameCreated/onGameDeleted) kan være forældede eller mangle. Ved et førstegangs-deploy kan det være en transient service-agent-fejl — kør workflow'et igen. Ellers tjek functions/index.js og IAM."
           {
             echo "## ⚠️ Cloud Functions-deploy FEJLEDE"
             echo ""
-            echo "onInboxCreate blev ikke deployet. Hosting + Firestore er ude, men push-notifikationer kan være forældede/døde."
+            echo "Hosting + Firestore er ude, men push-notifikationer kan være forældede/døde, og 'Hele siden' på statistikskærmen kan vise – (config/siteStats)."
             echo "- Førstegangs-deploy: prøv 'Re-run jobs' (transient propagering)."
             echo "- Ellers: se logs for trinet 'Deploy Cloud Functions'."
           } >> "$GITHUB_STEP_SUMMARY"

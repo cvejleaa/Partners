@@ -6,13 +6,15 @@
 //
 // Deploy: `firebase deploy --only functions` — kræver Blaze-plan.
 
-const {onDocumentCreated, onDocumentUpdated} =
+const {onDocumentCreated, onDocumentUpdated, onDocumentDeleted} =
   require("firebase-functions/v2/firestore");
 const {getFirestore} = require("firebase-admin/firestore");
 const {getMessaging} = require("firebase-admin/messaging");
 const {initializeApp} = require("firebase-admin/app");
 const {FieldValue} = require("firebase-admin/firestore");
 const {handleGameTurnUpdate, GAME_CODE_FORM} = require("./game_turn");
+const {gameCleanup} = require("./game_cleanup");
+const {writeSiteStats} = require("./site_stats_store");
 const {logger} = require("firebase-functions");
 const {pushLogFields, skippedLogFields, severityFor, STALE_CODES} =
   require("./push_log");
@@ -159,6 +161,30 @@ async function markStale(staleUids) {
   });
 }
 
+const cleanup = gameCleanup({
+  db,
+  logger,
+  refreshSiteStats: () => writeSiteStats(db),
+});
+
+const SMALL = {
+  database: "partners",
+  region: "europe-west1",
+  memory: "256MiB",
+  timeoutSeconds: 30,
+  maxInstances: 5,
+};
+
+exports.onGameCreated = onDocumentCreated(
+  {document: "games/{code}", ...SMALL},
+  () => cleanup.onCreated()
+);
+
+exports.onGameDeleted = onDocumentDeleted(
+  {document: "games/{code}", ...SMALL},
+  (event) => cleanup.onDeleted(event.params.code)
+);
+
 exports.onGameTurn = onDocumentUpdated(
   {
     document: "games/{code}",
@@ -176,6 +202,7 @@ exports.onGameTurn = onDocumentUpdated(
     code: event.params.code,
     pushToUser,
     markStale,
+    onGameOver: (game) => cleanup.onOver(event.params.code, game),
     // Presence ligger i en subcollection, saa opslaget roerer ikke selve
     // spil-doc'et og udloeser derfor ingen ny onGameTurn-invocation.
     presenceAt: async (gameCode, uid) => {

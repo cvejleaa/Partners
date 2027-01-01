@@ -9,6 +9,7 @@
     "test:report": "playwright show-report",
     "test:rules:run": "node --test --test-concurrency=1 firestore-tests/rules.test.mjs firestore-tests/my-games-archive.test.mjs",
     "test:rules": "firebase emulators:exec --only firestore --project demo-partners \"npm run test:rules:run\"",
+    "test:backend": "firebase emulators:exec --only firestore,auth --project demo-partners \"node --test --test-concurrency=1 functions-emulator-tests/scripts.test.mjs\"",
     "build:web": "flutter build web --release --base-href \"/\"",
     "serve:web": "npx --yes http-server build/web -p 8080 -c-1 --cors",
     "ci": "npm run build:web && (npm run serve:web &) && npx --yes wait-on http://localhost:8080 && playwright test"

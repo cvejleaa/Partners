@@ -20,7 +20,7 @@ Pr. spil (`games/{kode}`):
 - `members[]`, `hostUid`, `hostName`, `cardRules`, `createdAt`
 
 Pr. bruger (`users/{uid}`):
-- `displayName`, `emailLower`, `updatedAt`
+- `displayName`, `updatedAt`
 
 **Det vi ikke har endnu** (markeret 🔧 i tabellerne nedenfor):
 - Tidsstempel pr. træk (`t`) → tænketid-stats

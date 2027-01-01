@@ -155,12 +155,15 @@ function exchangePushTargets(before, after) {
  * @param {function(string[]): Promise<void>} opts.markStale
  * @param {function(string, string): Promise<number|null>} [opts.presenceAt]
  *   sidste presence-stempel (ms) for en uid i et spil, eller null
+ * @param {function(object): Promise<void>} [opts.onGameOver] oprydning og
+ *   maaling, kun ved selve overgangen til 'over'
  * @param {number} [opts.now] "nu" i ms — gives af kalderen, saa tests ikke
  *   afhaenger af uret
  * @return {Promise<void>}
  */
 async function handleGameTurnUpdate({
   before, after, code, pushToUser, markStale, presenceAt = null, now = null,
+  onGameOver = null,
 }) {
   // En skæv spil-kode giver INGEN push (hverken tur eller bytte) — tjekket
   // FØR presence-læsningen, så en afvisning er billig. Stats-markeringen ved
@@ -168,8 +171,8 @@ async function handleGameTurnUpdate({
   const codeOk = typeof code === "string" && GAME_CODE_FORM.test(code);
   const turnUid = codeOk ? turnPushTarget(before, after) : null;
   const exchangeUids = codeOk ? exchangePushTargets(before, after) : [];
-  const staleUids = isGameOverTransition(before, after) ?
-    staleTargets(after) : [];
+  const justEnded = isGameOverTransition(before, after);
+  const staleUids = justEnded ? staleTargets(after) : [];
 
   // Sad modtageren af tur-push'en og kiggede? Kun en MÅLING her (den sendes
   // uanset) — og den må aldrig kunne forhindre selve push'en: fejler
@@ -214,6 +217,7 @@ async function handleGameTurnUpdate({
   if (staleUids.length) {
     tasks.push(markStale(staleUids));
   }
+  if (justEnded && onGameOver) tasks.push(onGameOver(after));
   if (!tasks.length) return;
   const results = await Promise.allSettled(tasks);
   const rejected = results.find((r) => r.status === "rejected");

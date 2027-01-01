@@ -19,11 +19,17 @@ import {
   deleteDoc,
   deleteField,
   doc,
+  getCountFromServer,
   getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
   setDoc,
   setLogLevel,
   Timestamp,
   updateDoc,
+  where,
 } from 'firebase/firestore';
 
 const ADMIN_EMAIL = 'cvejleaa@gmail.com';
@@ -145,6 +151,168 @@ describe('users/{uid}', () => {
   });
   it('ANGREB: må ikke skrive en ANDENS profil', async () => {
     await assertFails(setDoc(doc(as('bob'), 'users/alice'), { name: 'hacked' }));
+  });
+});
+
+describe('e-mails er ikke til at høste (#67)', () => {
+  const mail = (email) => ({ email, email_verified: false });
+  it('ANGREB: ingen kan sætte en e-mail i den læsbare profil', async () => {
+    for (const d of [{ email: 'a@x.dk' }, { emailLower: 'a@x.dk' }]) {
+      await assertFails(setDoc(doc(as('alice'), 'users/alice'), { name: 'A', ...d }));
+    }
+    await seed((db) => setDoc(doc(db, 'users/bob'), { name: 'B' }));
+    await assertFails(updateDoc(doc(as('bob'), 'users/bob'), { email: 'b@x.dk' }));
+  });
+  it('en GAMMEL profil med e-mail kan stadig opdateres — og renses', async () => {
+    await seed((db) => setDoc(doc(db, 'users/alice'),
+      { name: 'A', email: 'a@x.dk', emailLower: 'a@x.dk' }));
+    const me = doc(as('alice'), 'users/alice');
+    await assertSucceeds(updateDoc(me, { fcmTokens: ['t'] }));
+    await assertFails(updateDoc(me, { email: 'andet@x.dk' }));
+    await assertSucceeds(updateDoc(me,
+      { email: deleteField(), emailLower: deleteField() }));
+  });
+  it('må pege SIN e-mail på sig selv (store bogstaver i token er ligegyldige)', async () => {
+    await assertSucceeds(setDoc(
+      doc(as('alice', mail('Alice@x.dk')), 'emailIndex/alice@x.dk'), { uid: 'alice' }));
+  });
+  it('ANGREB: må ikke kapre en ANDENS e-mail', async () => {
+    await seed((db) => setDoc(doc(db, 'emailIndex/alice@x.dk'), { uid: 'alice' }));
+    const db = as('mallory', mail('mallory@x.dk'));
+    await assertFails(setDoc(doc(db, 'emailIndex/alice@x.dk'), { uid: 'mallory' }));
+    await assertFails(setDoc(doc(db, 'emailIndex/ledig@x.dk'), { uid: 'mallory' }));
+    await assertFails(deleteDoc(doc(db, 'emailIndex/alice@x.dk')));
+    // Heller ikke pege sin egen adresse på en anden.
+    await assertFails(setDoc(doc(db, 'emailIndex/mallory@x.dk'), { uid: 'alice' }));
+    // En konto uden e-mail i token.
+    await assertFails(setDoc(doc(as('m2'), 'emailIndex/alice@x.dk'), { uid: 'm2' }));
+  });
+  it('indeks-posten rummer KUN uid, og ejeren må slette den', async () => {
+    const ref = doc(as('alice', mail('alice@x.dk')), 'emailIndex/alice@x.dk');
+    await assertFails(setDoc(ref, { uid: 'alice', note: 'x' }));
+    await assertSucceeds(setDoc(ref, { uid: 'alice' }));
+    await assertSucceeds(deleteDoc(ref));
+  });
+  it('ANGREB: indekset må ikke LISTES — kun slås op', async () => {
+    await seed((db) => setDoc(doc(db, 'emailIndex/alice@x.dk'), { uid: 'alice' }));
+    await assertFails(getDocs(collection(as('bob'), 'emailIndex')));
+    await assertFails(getDocs(query(collection(as('bob'), 'emailIndex'), limit(1))));
+    await assertFails(getDoc(doc(anon(), 'emailIndex/alice@x.dk')));
+    await assertSucceeds(getDoc(doc(as('bob'), 'emailIndex/alice@x.dk')));
+  });
+});
+
+describe('games: liste kun egne spil (#66)', () => {
+  const g = (uids, members, extra = {}) =>
+    ({ hostUid: uids[0], uids, members, names: ['A'], log: [], ...extra });
+  beforeEach(() => seed(async (db) => {
+    await setDoc(doc(db, 'games/AB'), g(['alice', 'bob'], ['alice', 'bob'],
+      { status: 'over', finishedAt: Timestamp.fromMillis(1000) }));
+    await setDoc(doc(db, 'games/CD'), g(['carol', 'dan'], ['carol', 'dan'],
+      { status: 'playing' }));
+  }));
+  const games = (db) => collection(db, 'games');
+
+  it('ANGREB: en fremmed kan ikke hente hele samlingen', async () => {
+    const db = as('mallory');
+    await assertFails(getDocs(games(db)));
+    await assertFails(getDocs(query(games(db), limit(1))));
+    await assertFails(getDocs(query(games(db), where('status', '==', 'over'))));
+    await assertFails(getCountFromServer(games(db)));
+  });
+  it('ANGREB: heller ikke en andens spil via members/uids', async () => {
+    const db = as('mallory');
+    for (const f of ['members', 'uids']) {
+      await assertFails(getDocs(query(games(db), where(f, 'array-contains', 'alice'))));
+    }
+  });
+  it('klientens egne forespørgsler virker stadig', async () => {
+    const db = as('alice');
+    const mine = (f, ...rest) => query(games(db), where(f, 'array-contains', 'alice'), ...rest);
+    const expectOne = async (q) => {
+      const s = await assertSucceeds(getDocs(q));
+      if (s.size !== 1) throw new Error(`forventede 1 spil, fik ${s.size}`);
+    };
+    await expectOne(mine('members', where('status', 'in', ['over', 'playing'])));
+    await expectOne(mine('uids'));
+    await expectOne(mine('uids', where('finishedAt', '>', Timestamp.fromMillis(0))));
+    await expectOne(mine('uids', orderBy('finishedAt', 'desc'), limit(5)));
+  });
+  it('ét spil kan slås op på koden, før man er med', async () => {
+    await assertSucceeds(getDoc(doc(as('mallory'), 'games/CD')));
+  });
+  it('admin kan liste alt (genberegn alt)', async () => {
+    const s = await assertSucceeds(getDocs(games(as('adm', admin))));
+    if (s.size !== 2) throw new Error(`forventede 2, fik ${s.size}`);
+    await assertFails(getDocs(games(as('x', { email: ADMIN_EMAIL, email_verified: false }))));
+  });
+});
+
+describe('games: loft på loggen (#107)', () => {
+  const log = (n) => Array.from({ length: n }, (_, i) => ({ i }));
+  it('3000 poster går; 3001 afvises — også ved oprettelse', async () => {
+    await seed((db) => setDoc(doc(db, 'games/LOG'), { hostUid: 'alice',
+      status: 'playing', members: ['alice'], uids: ['alice', null, null, null], log: [] }));
+    const ref = doc(as('alice'), 'games/LOG');
+    await assertSucceeds(updateDoc(ref, { log: log(3000) }));
+    await assertFails(updateDoc(ref, { log: log(3001) }));
+    await assertFails(updateDoc(ref, { log: 'x'.repeat(5000) }));
+    await assertFails(setDoc(doc(as('alice'), 'games/NY'), { hostUid: 'alice',
+      status: 'over', members: ['alice'], uids: ['alice'], log: log(3001) }));
+  });
+  it('loggen skal være en liste', async () => {
+    await seed((db) => setDoc(doc(db, 'games/LT'), { hostUid: 'alice',
+      status: 'playing', members: ['alice'], uids: ['alice'], log: [] }));
+    for (const v of ['x', { a: 1 }]) {
+      await assertFails(updateDoc(doc(as('alice'), 'games/LT'), { log: v }));
+    }
+  });
+  it('ANGREB: en fremmed fylder loggen i en åben lobby og låser spillet', async () => {
+    await seed((db) => setDoc(doc(db, 'games/LL'), { hostUid: 'alice', status: 'lobby',
+      members: ['alice'], uids: ['alice', null, null, null], log: [] }));
+    await assertFails(updateDoc(doc(as('mallory'), 'games/LL'), { log: log(3000) }));
+    await assertFails(updateDoc(doc(as('mallory'), 'games/LL'), { log: log(1) }));
+    const host = doc(as('alice'), 'games/LL');
+    await assertSucceeds(updateDoc(host, { status: 'playing' }));
+    await assertSucceeds(updateDoc(host, { log: arrayUnion({ i: 0 }) }));
+  });
+  it('et spil OVER loftet kan stadig skrives uden at røre loggen', async () => {
+    await seed((db) => setDoc(doc(db, 'games/LO'), { hostUid: 'alice', status: 'playing',
+      members: ['alice'], uids: ['alice'], log: log(3100) }));
+    const ref = doc(as('alice'), 'games/LO');
+    await assertSucceeds(updateDoc(ref, { 'seen.alice': 3100 }));
+    await assertFails(updateDoc(ref, { log: arrayUnion({ ny: 1 }) }));
+  });
+  it('et gammelt spil uden log kan stadig skrives', async () => {
+    await seed((db) => setDoc(doc(db, 'games/GL'), { hostUid: 'alice',
+      status: 'playing', members: ['alice'], uids: ['alice'] }));
+    await assertSucceeds(updateDoc(doc(as('alice'), 'games/GL'), { x: 1 }));
+  });
+});
+
+describe('forudsætning for "Sidste spil" (#114)', () => {
+  it('orderBy(finishedAt) udelader spil uden feltet — derfor faldet tilbage', async () => {
+    await seed(async (db) => {
+      await setDoc(doc(db, 'games/U'), { uids: ['alice'], status: 'over' });
+      await setDoc(doc(db, 'games/M'), { uids: ['alice'], status: 'over',
+        finishedAt: Timestamp.now() });
+    });
+    const s = await getDocs(query(collection(as('alice'), 'games'),
+      where('uids', 'array-contains', 'alice'), orderBy('finishedAt', 'desc')));
+    if (s.size !== 1) throw new Error(`forventede 1, fik ${s.size}`);
+  });
+});
+
+describe('admins push-tal uden gennemløb (#83)', () => {
+  it('fcmTokens > [] tæller kun profiler med mindst én token', async () => {
+    await seed(async (db) => {
+      await setDoc(doc(db, 'users/a'), { fcmTokens: ['t1', 't2'] });
+      await setDoc(doc(db, 'users/b'), { fcmTokens: [] });
+      await setDoc(doc(db, 'users/c'), { name: 'uden felt' });
+    });
+    const s = await getCountFromServer(query(
+      collection(as('adm', admin), 'users'), where('fcmTokens', '>', [])));
+    if (s.data().count !== 1) throw new Error(`forventede 1, fik ${s.data().count}`);
   });
 });
 

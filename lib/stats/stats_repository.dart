@@ -11,6 +11,7 @@
 // UserStats. Kun varianter med gamesPlayed > 0 skrives (ingen tomme nøgler).
 
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:flutter/foundation.dart';
 
 import '../game/card_rules.dart';
 import '../models/variant_config.dart';
@@ -154,9 +155,16 @@ class LastGameStats {
 }
 
 class StatsRepository {
-  StatsRepository();
+  StatsRepository({FirebaseFirestore? db}) : _dbOverride = db;
 
-  FirebaseFirestore get _db => firestore;
+  /// Kun sat i test.
+  final FirebaseFirestore? _dbOverride;
+  FirebaseFirestore get _db => _dbOverride ?? firestore;
+
+  /// Antal gange HELE brugerens historik er hentet — det dyre kald (#114).
+  /// Kun til test.
+  @visibleForTesting
+  int fullHistoryReads = 0;
 
   /// FULD scan af alle afsluttede spil.
   ///
@@ -204,6 +212,7 @@ class StatsRepository {
   /// fra "alle spil i appen" til "denne brugers spil", og vokser dermed ikke
   /// længere kvadratisk med appens levetid.
   Future<List<Map<String, dynamic>>> _ownFinishedGames(String uid) async {
+    fullHistoryReads++;
     final snap = await _db
         .collection('games')
         .where('uids', arrayContains: uid)
@@ -451,19 +460,65 @@ class StatsRepository {
     });
   }
 
+  static const int _kLatestPage = 5;
+  static const int _kLatestNextPages = 50;
+
+  /// Brugerens nyeste spil, der tæller i statistikken — uden at hente hele
+  /// historikken (#114). Læses i små sider, for de nyeste kan være solospil,
+  /// der ikke tæller med.
+  Future<Map<String, dynamic>?> _latestCountedGame(String uid) async {
+    // Spiller man kun mod computeren, ville siderne herunder ende med at læse
+    // alt for at finde ingenting. Cachen ved det i forvejen.
+    final Map<String, dynamic>? cached =
+        (await _db.collection('userStats').doc(uid).get()).data();
+    if (cached != null &&
+        statsCursorOf(cached) != null &&
+        !statsNeedRecompute(cached) &&
+        UserStatsDoc.fromJson(cached).total.gamesPlayed == 0) {
+      return null;
+    }
+    try {
+      final Query<Map<String, dynamic>> query = _db
+          .collection('games')
+          .where('uids', arrayContains: uid)
+          .orderBy('finishedAt', descending: true);
+      DocumentSnapshot<Map<String, dynamic>>? after;
+      int size = _kLatestPage;
+      while (true) {
+        final page =
+            await (after == null ? query : query.startAfterDocument(after))
+                .limit(size)
+                .get();
+        for (final d in page.docs) {
+          final Map<String, dynamic> g = <String, dynamic>{
+            ...d.data(),
+            'code': d.id,
+          };
+          if (g['status'] == 'over' && countsInStats(g)) return g;
+        }
+        if (page.docs.length < size) break;
+        size = _kLatestNextPages;
+        after = page.docs.last;
+      }
+    } on FirebaseException catch (e) {
+      // Indekset bygges stadig efter deploy.
+      if (e.code != 'failed-precondition') rethrow;
+    }
+    // Spil fra før 2026-08-21 uden `finishedAt` (#84) ses ikke ovenfor.
+    final List<Map<String, dynamic>> all = await _ownFinishedGames(uid);
+    if (all.isEmpty) return null;
+    all.sort((a, b) => gameTimeMs(b).compareTo(gameTimeMs(a)));
+    return all.first;
+  }
+
   /// Beregn stats for KUN det seneste afsluttede spil hvor [uid] var med —
   /// plus spillets variant-id (fra state.vid, rå attributions-nøgle).
   ///
   /// Bruges af profilskærmen til at vise "sidste spil" ved siden af det
   /// samlede billede. Returnerer null hvis spilleren ikke har færdige spil.
   Future<LastGameStats?> lastGameStatsFor(String uid) async {
-    // Kun brugerens egne spil — ikke en fuld collection-scan (se
-    // [_ownFinishedGames]).
-    final docs = await _ownFinishedGames(uid);
-    if (docs.isEmpty) return null;
-    // nyeste først
-    docs.sort((a, b) => gameTimeMs(b).compareTo(gameTimeMs(a)));
-    final latest = docs.first;
+    final Map<String, dynamic>? latest = await _latestCountedGame(uid);
+    if (latest == null) return null;
     final stats = computeAllStats(<Map<String, dynamic>>[latest])[uid];
     if (stats == null) return null;
     final String vid = variantIdOfGameDoc(latest);
@@ -537,6 +592,43 @@ class StatsRepository {
     return UserStats(uid: doc.total.uid, displayName: doc.total.displayName);
   }
 
+  /// Rapporten ud af cachen — eller null, hvis cachen ikke står PRÆCIS ved
+  /// dette spil (nyere spil er talt med, eller variant-opdelingen mangler).
+  ///
+  /// Slutrapporten åbner, mens genberegningen for det samme spil stadig er i
+  /// gang. Er cachen bagud, kører vi den derfor selv og venter på den; to
+  /// samtidige kald er ufarlige ([recomputeAndSaveOwn] er en transaktion på
+  /// cursoren).
+  Future<GameReport?> _reportFromCache(String uid, Map<String, dynamic> game,
+      String Function(String variantId)? labelFor) async {
+    final Timestamp? finishedAt = _finishedAtOf(game);
+    if (finishedAt == null) return null;
+    final ref = _db.collection('userStats').doc(uid);
+    Map<String, dynamic>? data = (await ref.get()).data();
+    Timestamp? cursor = statsCursorOf(data);
+    if (cursor == null || cursor.compareTo(finishedAt) < 0) {
+      await recomputeAndSaveOwn(uid);
+      data = (await ref.get()).data();
+      cursor = statsCursorOf(data);
+    }
+    if (data == null || cursor != finishedAt) return null;
+    final String vid = variantIdOfGameDoc(game);
+    final UserStats? aggregate =
+        recordAggregateFor(UserStatsDoc.fromJson(data), vid);
+    final UserStats? lastGame =
+        computeAllStats(<Map<String, dynamic>>[game])[uid];
+    if (aggregate == null || lastGame == null) return null;
+    return GameReport(
+      records: recordsFromLastGame(
+        aggregate: aggregate,
+        lastGame: lastGame,
+        variantLabel:
+            labelFor != null ? labelFor(vid) : variantForState(vid).shortLabel,
+      ),
+      anchor: aggregate,
+    );
+  }
+
   /// Rekorder for ÉT bestemt spil ([code]) — målt som de så ud DENGANG.
   ///
   /// Aggregatet bygges kun af de spil der var afsluttet på det tidspunkt
@@ -545,10 +637,23 @@ class StatsRepository {
   /// påstå "ny rekord" ud fra tal, der først kom senere — eller tie om en
   /// rekord, der faktisk blev sat dengang.
   ///
-  /// Koster samme ENE forespørgsel som en almindelig genberegning: alle
-  /// brugerens spil er allerede hentet.
+  /// Er spillet det SENESTE, brugeren har afsluttet, er "dengang" nu: så står
+  /// tallene allerede i cachen, og kun to dokumenter læses (#114). Kun en
+  /// ældre rapport fra arkivet henter hele historikken.
   Future<GameReport> recordsForGame(String uid, String code,
       {String Function(String variantId)? labelFor}) async {
+    final Map<String, dynamic>? raw =
+        (await _db.collection('games').doc(code).get()).data();
+    if (raw == null ||
+        raw['status'] != 'over' ||
+        !countsInStats(raw) ||
+        !((raw['uids'] as List?) ?? const <dynamic>[]).contains(uid)) {
+      return const GameReport();
+    }
+    final GameReport? cached = await _reportFromCache(
+        uid, <String, dynamic>{...raw, 'code': code}, labelFor);
+    if (cached != null) return cached;
+
     final List<Map<String, dynamic>> games = await _ownFinishedGames(uid);
     final Map<String, dynamic>? game = gameWithCode(games, code);
     if (game == null) return const GameReport();
