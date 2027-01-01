@@ -106,6 +106,19 @@ final myGamesProvider = StreamProvider.autoDispose<List<GameSummary>>((ref) {
   return ref.read(onlineServiceProvider).myGamesFor(user.uid);
 });
 
+/// En ny spilkode: 6 tegn uden 0/O og 1/I, så den kan læses højt.
+///
+/// Koden er det eneste, der holder en fremmed ude af et spil: enhver indlogget
+/// må slå ÉT spil op på den. Med 4 tegn (ca. 1 mio. koder) kunne alle prøves af
+/// på få timer; 6 tegn giver ca. 1 mia. Derfor også [Random.secure] — en
+/// almindelig [Random] kan forudsiges. Gamle spil beholder deres kode.
+String newGameCode() {
+  const String chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  final Random r = Random.secure();
+  return List<String>.generate(6, (_) => chars[r.nextInt(chars.length)])
+      .join();
+}
+
 /// [bounded] med genforsøg, og [unbounded] hvis indekset mangler. Kernen i
 /// [OnlineService.myGamesFor].
 Stream<T> resilientStream<T>({
@@ -893,12 +906,6 @@ class OnlineService {
   // Spil: opret / invitér / join / start
   // -------------------------------------------------------------------------
 
-  String _genCode() {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final r = Random();
-    return List.generate(4, (_) => chars[r.nextInt(chars.length)]).join();
-  }
-
   /// Standard-paletten (rød, blå, grøn, gul).
   static const List<int> kPalette = kLobbyPalette;
 
@@ -931,7 +938,7 @@ class OnlineService {
   }) async {
     final uid = _auth.currentUser!.uid;
     final name = await myDisplayName();
-    final code = _genCode();
+    final code = newGameCode();
     // Læs den autoritative kort-konfiguration direkte fra Firestore i stedet
     // for at stole på den lokale [cardRulesProvider]. Provideren starter med
     // defaults og loader async, så hvis værten opretter et spil før loaden er
