@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
 
@@ -21,6 +22,7 @@ import 'models/piece.dart';
 import 'models/player.dart';
 import 'models/playing_card.dart';
 import 'models/variant_config.dart';
+import 'online/friends_service.dart';
 import 'online/online_service.dart';
 import 'online/push_service.dart';
 import 'online/serialize.dart';
@@ -581,6 +583,9 @@ class _PartnersAppState extends ConsumerState<PartnersApp>
             debugPrint('[stats] selvhelbredelse fejlede: $e');
             return false;
           });
+          unawaited(FriendsService().moveOwnEmailIfNeeded().catchError(
+              (Object e) =>
+                  debugPrint('[profil] e-mail kunne ikke flyttes: $e')));
         }
       }
     });

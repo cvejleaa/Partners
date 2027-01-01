@@ -18,6 +18,7 @@ import '../../models/piece.dart';
 import '../../models/variant_config.dart';
 import '../../online/game_delete.dart';
 import '../../online/online_service.dart';
+import '../../online/presence_heartbeat.dart';
 import '../../online/push_service.dart';
 import '../../online/spectator_note.dart';
 import '../../online/replay_story.dart';
@@ -160,7 +161,7 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
             ? Duration.zero
             : const Duration(milliseconds: 560),
       );
-  Timer? _heartbeat;
+  late final PresenceHeartbeat _heartbeat;
   String _lastTakeoverSig = '';
   bool _initialReplayChecked = false;
   int _liveSeenAck = 0;
@@ -179,11 +180,12 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
   // Baggrunds-ophold længere end dette regnes som "rigtig væk" og udløser en
   // Firestore-genforbindelse ved resume; kortere (fane-flimmer) gør ikke.
   static const Duration _kLongBackground = Duration(seconds: 5);
-  // Presence (uid → ms) opdateres løbende af en manuel lytter, men UI'et
-  // rebuild'es kun THROTTLET (#14) — ikke pr. heartbeat-snapshot.
+  // Presence (uid → ms) opdateres løbende af en manuel lytter; UI'et bygges
+  // kun om, når online-markørerne ændrer sig (#14/#97).
   Map<String, int> _presenceMs = const <String, int>{};
   ProviderSubscription<AsyncValue<Map<String, int>>>? _presenceSub;
-  Timer? _presenceThrottle;
+  final OnlineSeatsTracker _onlineSeats = OnlineSeatsTracker();
+  List<dynamic>? _seatUids;
 
   OnlineService get _svc => ref.read(onlineServiceProvider);
 
@@ -193,65 +195,52 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
     WidgetsBinding.instance.addObserver(this);
     _capturedSvc = _svc;
     openOnlineGameCode.value = widget.code;
-    // ignore: discarded_futures
-    _svc.heartbeat(widget.code);
-    _heartbeat = Timer.periodic(kPresenceInterval, (_) {
-      // Opdater KUN presence når appen er synlig/i forgrunden. Ellers lader vi
-      // presence blive forældet, så en fraværende spiller (fx en Android-PWA
-      // der lever i baggrunden) faktisk ser "væk" ud og får en tur-push.
-      if (_appVisible()) {
-        // ignore: discarded_futures
-        _svc.heartbeat(widget.code);
-      }
-      // Sikkerhedsnet mod AI-freeze: hvis _maybeHostAct har markeret en sig
-      // som behandlet men handlingen aldrig trådte i kraft (transient fejl,
-      // app i baggrunden, mistet snapshot), står vi fast indtil Firestore-
-      // doc'et opdateres — hvilket ikke sker når intet sker. Ryd
-      // dedup-nøglerne her og rebuild så _maybeHostAct prøver igen.
-      // aiSeatMove er idempotent: den exit'er hvis state.currentPlayerIndex
-      // har bevæget sig, så vi kan ikke trække to gange ved en uskyld.
-      //
-      // KUN værten (#11): kun værten driver AI og bruger _lastProcessed/
-      // _lastTakeoverSig. Ikke-værter havde intet udbytte af dette rebuild —
-      // det var bare spildt CPU/batteri hvert 7. sekund pr. åben fane.
-      if (_isHost && mounted && !_busy && !_aiActionPending) {
-        _lastProcessed = '';
-        _lastTakeoverSig = '';
-        setState(() {});
-      }
-    });
-    // Presence-lytter (#14): opdatér feltet løbende, men rebuild THROTTLET.
-    // ref.listenManual abonnerer UDEN at rebuild'e widget'en pr. snapshot —
-    // så en heartbeat hvert ~1,75s ikke længere trigger et fuldt rebuild af
-    // hele skærmen hos alle klienter. onlineSeats/AI-tjek er stadig baseret på
-    // friske stempler (feltet), kun selve genrenderingen er throttlet.
+    final OnlineService svc = _svc;
+    _heartbeat = PresenceHeartbeat(
+      beat: () => unawaited(svc.heartbeat(widget.code)),
+      onTick: _onHeartbeatTick,
+    )..start();
+    // ref.listenManual abonnerer UDEN at bygge skærmen om pr. snapshot; det
+    // gør vi kun, når nogen faktisk er kommet eller gået (#14/#97).
     _presenceSub = ref.listenManual<AsyncValue<Map<String, int>>>(
       presenceStreamProvider(widget.code),
       (prev, next) {
         final Map<String, int>? m = next.valueOrNull;
         if (m == null) return;
         _presenceMs = m;
-        _schedulePresenceRebuild();
+        _rebuildIfOnlineChanged();
       },
       fireImmediately: true,
     );
   }
 
-  /// Planlæg ét rebuild om lidt, hvis der ikke allerede er et planlagt — så en
-  /// byge af presence-snapshots (op til ~hver 1,75s i et 4-spillers spil)
-  /// koalesceres til højst ét rebuild pr. vindue i stedet for ét pr. snapshot.
-  ///
-  /// Friskheds-grænsen for online-markørerne afhænger af at presence-streamen
-  /// bliver ved med at emitte (i praksis garanteret af klientens EGEN heartbeat
-  /// hvert kPresenceInterval, der selv skriver til presence-collectionen) — det
-  /// er ikke et hårdt ur-garanteret loft. AI-overtagelsen er dækket separat af
-  /// værtens 7s-timer, så den påvirkes ikke.
-  void _schedulePresenceRebuild() {
-    if (_presenceThrottle != null) return;
-    _presenceThrottle = Timer(const Duration(seconds: 4), () {
-      _presenceThrottle = null;
-      if (mounted) setState(() {});
-    });
+  void _onHeartbeatTick() {
+    if (!mounted) return;
+    // Sikkerhedsnet mod AI-freeze: hvis _maybeHostAct har markeret en sig
+    // som behandlet men handlingen aldrig trådte i kraft (transient fejl,
+    // app i baggrunden, mistet snapshot), står vi fast indtil Firestore-
+    // doc'et opdateres — hvilket ikke sker når intet sker. Ryd
+    // dedup-nøglerne her og rebuild så _maybeHostAct prøver igen.
+    // aiSeatMove er idempotent: den exit'er hvis state.currentPlayerIndex
+    // har bevæget sig, så vi kan ikke trække to gange ved en uskyld.
+    //
+    // KUN værten (#11): kun værten driver AI og bruger _lastProcessed/
+    // _lastTakeoverSig. Ikke-værter har intet udbytte af dette rebuild.
+    if (_isHost && !_busy && !_aiActionPending) {
+      _lastProcessed = '';
+      _lastTakeoverSig = '';
+      setState(() {});
+      return;
+    }
+    // Alle andre: et stempel bliver gammelt, uden at der kommer et snapshot.
+    _rebuildIfOnlineChanged();
+  }
+
+  void _rebuildIfOnlineChanged() {
+    final List<dynamic>? uids = _seatUids;
+    // Før første build er der ingen markører at opdatere.
+    if (uids == null || !mounted) return;
+    if (_onlineSeats.update(uids, _presenceMs)) setState(() {});
   }
 
   /// Skriv den seneste sete log-position til Firestore — men KUN hvis den er
@@ -266,12 +255,6 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
     // Fire-and-forget via den fangede service (ref kan være væk i dispose).
     // ignore: discarded_futures
     (_capturedSvc ?? _svc).markSeen(widget.code, n).catchError((_) {});
-  }
-
-  /// True når appen er synlig/i forgrunden (så vi bør opdatere presence).
-  bool _appVisible() {
-    final AppLifecycleState? s = WidgetsBinding.instance.lifecycleState;
-    return s != AppLifecycleState.hidden && s != AppLifecycleState.paused;
   }
 
   @override
@@ -308,8 +291,7 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
   Future<void> _refreshFromBackground({required bool reconnect}) async {
     if (reconnect) await _svc.reconnect();
     if (!mounted) return;
-    // ignore: discarded_futures
-    _svc.heartbeat(widget.code);
+    _heartbeat.beatNow();
     ref.invalidate(gameStreamProvider(widget.code));
     if (mounted) setState(() {});
   }
@@ -322,8 +304,7 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
       openOnlineGameCode.value = null;
     }
     _flushSeen();
-    _heartbeat?.cancel();
-    _presenceThrottle?.cancel();
+    _heartbeat.dispose();
     _presenceSub?.close();
     super.dispose();
   }
@@ -331,10 +312,8 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
   @override
   Widget build(BuildContext context) {
     final snap = ref.watch(gameStreamProvider(widget.code));
-    // Presence læses fra et felt der opdateres af en THROTTLET lytter (#14) —
-    // IKKE ref.watch, som ville rebuild'e hele skærmen ved hver spillers
-    // heartbeat (~hver 1,75s i et 4-spillers spil, hos alle klienter). Feltet
-    // holdes friskt løbende; selve rebuild'et sker højst hvert par sekunder.
+    // Presence læses fra et felt (#14) — IKKE ref.watch, som ville bygge hele
+    // skærmen om ved hver spillers heartbeat. Se _rebuildIfOnlineChanged.
     final Map<String, int> presenceMs = _presenceMs;
     // Varianten skal på SCAFFOLD'en, som bygges FØR snap.when — læs doc'et
     // defensivt her (loading/fejl/ukendt id → klassisk grøn). NB: ved allerførste
@@ -415,6 +394,7 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
           // Kun et SVAR fra serveren: et cachet "findes ikke" (offline, kold
           // cache) må ikke få et levende spil til at se slettet ud (QC-fund).
           if (!doc.exists && !doc.metadata.isFromCache) {
+            _heartbeat.end();
             return const GameDeletedView(dark: true);
           }
           if (d == null || d['state'] == null) {
@@ -430,6 +410,8 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
           final myUid = _svc.uid;
           final int mySeat = uids.indexOf(myUid);
           final bool isHost = d['hostUid'] == myUid;
+          _seatUids = uids;
+          if (state.winningTeamIndex != null) _heartbeat.end();
           _isHost = isHost; // så heartbeat-timeren kun rebuild'er hos værten (#11)
           final log = (d['log'] as List? ?? <dynamic>[]);
           final lastByPlayer = _updateLastByPlayer(log);
@@ -459,10 +441,8 @@ class _OnlineGameScreenState extends ConsumerState<OnlineGameScreen>
           // AI-overtagelsen (seatIsAway), så de to ikke kan divergere. Presence
           // kommer fra en SEPARAT stream (subcollection), så de hyppige
           // heartbeats ikke rører spil-doc'et — se forbrugs-fund #4.
-          final Set<int> onlineSeats = <int>{
-            for (int seat = 0; seat < uids.length; seat++)
-              if (!OnlineService.seatIsAway(uids, presenceMs, seat)) seat,
-          };
+          _onlineSeats.update(uids, presenceMs);
+          final Set<int> onlineSeats = _onlineSeats.seats;
 
           if (state.winningTeamIndex != null && !_winNav.navigated) {
             // Stats genberegnes præcis én gang; navigationen har sin EGEN

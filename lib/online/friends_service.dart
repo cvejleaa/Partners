@@ -1,5 +1,6 @@
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'online_service.dart';
@@ -33,6 +34,11 @@ class FriendRef {
   }
 }
 
+/// Ligner [q] en HEL e-mail? Så slås den op præcist — man kan ikke længere
+/// søge på begyndelsen af en adresse (#67).
+bool looksLikeEmail(String q) =>
+    RegExp(r'^[^\s@/]+@[^\s@/]+\.[^\s@/]+$').hasMatch(q.trim());
+
 /// Letvægts-data for en bruger fundet i søgning (læser fra `users/{uid}`).
 class UserRef {
   UserRef({
@@ -45,18 +51,20 @@ class UserRef {
 
   final String uid;
   final String displayName;
+
+  /// Kun udfyldt, når brugeren blev fundet på netop den adresse — altså når
+  /// den, der søger, allerede kendte den.
   final String email;
   final String? avatar;
   final String? photoURL;
 
-  factory UserRef.fromDoc(DocumentSnapshot<Map<String, dynamic>> doc) {
+  factory UserRef.fromDoc(DocumentSnapshot<Map<String, dynamic>> doc,
+      {String email = ''}) {
     final d = doc.data() ?? const <String, dynamic>{};
     return UserRef(
       uid: doc.id,
       displayName: (d['displayName'] as String?) ?? 'Spiller',
-      email: (d['email'] as String?) ??
-          (d['emailLower'] as String?) ??
-          '',
+      email: email,
       avatar: d['avatar'] as String?,
       photoURL: d['photoURL'] as String?,
     );
@@ -106,18 +114,21 @@ class InboxInvite {
 ///  * `users/{uid}/inbox/{inviteId}` — invitationer; ejer læser/sletter,
 ///    andre signed-in må oprette.
 class FriendsService {
-  FriendsService();
+  FriendsService({FirebaseFirestore? db}) : _dbOverride = db;
 
-  final FirebaseAuth _auth = FirebaseAuth.instance;
-  FirebaseFirestore get _db => firestore;
+  /// Kun sat i test.
+  final FirebaseFirestore? _dbOverride;
+
+  FirebaseAuth get _auth => FirebaseAuth.instance;
+  FirebaseFirestore get _db => _dbOverride ?? firestore;
 
   CollectionReference<Map<String, dynamic>> get _users => _db.collection('users');
 
   String? get _uid => _auth.currentUser?.uid;
 
   /// Sørg for at den aktuelle brugers profil-doc findes/er opdateret. Skriver
-  /// `displayName`, `email`, `emailLower`, `photoURL` og `updatedAt` så
-  /// søgning på navn/email virker. Fejler stille — login skal stadig kunne
+  /// navnet i den læsbare profil og e-mailen i `emailIndex` (#67), så søgning
+  /// på begge virker. Fejler stille — login skal stadig kunne
   /// gennemføres selv hvis Firestore-skriv slår fejl (offline, regler osv.).
   Future<void> ensureUserDoc() async {
     final user = _auth.currentUser;
@@ -127,11 +138,14 @@ class FriendsService {
         ? user.displayName!
         : (email.isNotEmpty ? email.split('@').first : 'Spiller');
     try {
+      await moveEmailToIndex(user.uid, email);
+    } catch (e) {
+      debugPrint('[profil] e-mail-indekset kunne ikke skrives: $e');
+    }
+    try {
       await _users.doc(user.uid).set(<String, dynamic>{
         'displayName': name,
         'displayNameLower': name.toLowerCase(),
-        'email': email,
-        'emailLower': email.toLowerCase(),
         if (user.photoURL != null) 'photoURL': user.photoURL,
         'updatedAt': FieldValue.serverTimestamp(),
       }, SetOptions(merge: true));
@@ -140,50 +154,77 @@ class FriendsService {
     }
   }
 
-  /// Case-insensitiv søgning på e-mail eller displayName. Max 10 resultater.
+  /// Læg [email] i indekset og FJERN den fra den læsbare profil (#67).
+  /// Rækkefølgen er vigtig: indekset først, så brugeren altid kan findes.
+  Future<void> moveEmailToIndex(String uid, String email) async {
+    final String key = email.trim().toLowerCase();
+    if (looksLikeEmail(key)) {
+      await _db
+          .collection('emailIndex')
+          .doc(key)
+          .set(<String, dynamic>{'uid': uid});
+    }
+    await _users.doc(uid).set(<String, dynamic>{
+      'email': FieldValue.delete(),
+      'emailLower': FieldValue.delete(),
+    }, SetOptions(merge: true));
+  }
+
+  /// Ved app-start: flyt min e-mail, hvis min profil stadig bærer den fra før
+  /// #67. Ét dokument-læs; skriver kun den ene gang.
+  Future<void> moveOwnEmailIfNeeded() async {
+    final User? user = _auth.currentUser;
+    if (user == null) return;
+    final Map<String, dynamic>? d = (await _users.doc(user.uid).get()).data();
+    if (d == null ||
+        !(d.containsKey('email') || d.containsKey('emailLower'))) {
+      return;
+    }
+    await moveEmailToIndex(user.uid, user.email ?? '');
+  }
+
+  /// Slå en bruger op på sin HELE e-mail.
+  Future<UserRef?> findByEmail(String email) async {
+    final String key = email.trim().toLowerCase();
+    if (!looksLikeEmail(key)) return null;
+    final hit = await _db.collection('emailIndex').doc(key).get();
+    final String? uid = hit.data()?['uid'] as String?;
+    if (uid != null) {
+      final profile = await _users.doc(uid).get();
+      if (profile.exists) return UserRef.fromDoc(profile, email: key);
+    }
+    // Overgang: brugere, hvis profil endnu ikke er flyttet
+    // (functions/scripts/migrate_emails.js). Finder intet, når alle er.
+    final old =
+        await _users.where('emailLower', isEqualTo: key).limit(1).get();
+    return old.docs.isEmpty
+        ? null
+        : UserRef.fromDoc(old.docs.first, email: key);
+  }
+
+  /// Søgning på begyndelsen af et navn eller på en HEL e-mail. Max 10
+  /// resultater, store/små bogstaver er ligegyldige.
   /// Returnerer en tom liste hvis søgestrengen er for kort.
   Future<List<UserRef>> searchUsers(String query) async {
     final q = query.trim().toLowerCase();
     if (q.length < 2) return const <UserRef>[];
 
-    // Prefix-søgning a la "begynder med": [q, q + ] er Firestore-mønsteret.
-    final String end = '$q';
-
-    // To parallelle queries: email-prefix og displayName-prefix. Vi flettes
-    // sammen, deduper på uid, og filtrerer egen bruger fra.
-    final emailFut = _users
-        .orderBy('emailLower')
-        .startAt(<dynamic>[q])
-        .endAt(<dynamic>[end])
-        .limit(10)
-        .get();
-    final nameFut = _users
-        .orderBy('displayNameLower')
-        .startAt(<dynamic>[q])
-        .endAt(<dynamic>[end])
-        .limit(10)
-        .get();
-
-    final results = <String, UserRef>{};
-    try {
-      final snaps = await Future.wait(<Future<QuerySnapshot<Map<String, dynamic>>>>[
-        emailFut,
-        nameFut,
-      ]);
-      for (final qs in snaps) {
-        for (final d in qs.docs) {
-          if (d.id == _uid) continue; // ikke vis sig selv
-          results.putIfAbsent(d.id, () => UserRef.fromDoc(d));
-        }
-      }
-    } catch (_) {
-      // Hvis displayNameLower-feltet ikke findes på gamle docs vil orderBy
-      // springe dem over. Det er ok — vi falder tilbage på email-resultater.
+    if (looksLikeEmail(q)) {
+      final UserRef? u = await findByEmail(q);
+      return <UserRef>[if (u != null && u.uid != _uid) u];
     }
 
-    final list = results.values.toList();
-    if (list.length > 10) return list.sublist(0, 10);
-    return list;
+    // Prefix-søgning a la "begynder med".
+    final snap = await _users
+        .orderBy('displayNameLower')
+        .startAt(<dynamic>[q])
+        .endAt(<dynamic>['$q\uf8ff'])
+        .limit(10)
+        .get();
+    return <UserRef>[
+      for (final d in snap.docs)
+        if (d.id != _uid) UserRef.fromDoc(d), // ikke vis sig selv
+    ];
   }
 
   /// Stream over alle venner for den aktuelle bruger.
@@ -199,8 +240,9 @@ class FriendsService {
   }
 
   /// Tilføj en ven (kopi af basal profil-info i vores eget friends-subcollection).
-  /// Slår profilen op først så vi får navn/email med.
-  Future<void> addFriend(String friendUid) async {
+  /// Slår profilen op først, så vi får navnet med.
+  /// [email] følger kun med, hvis jeg selv fandt vennen på den.
+  Future<void> addFriend(String friendUid, {String email = ''}) async {
     final uid = _uid;
     if (uid == null) throw 'Du er ikke logget ind';
     if (friendUid == uid) throw 'Du kan ikke tilføje dig selv';
@@ -212,9 +254,7 @@ class FriendsService {
         .doc(friendUid)
         .set(<String, dynamic>{
       'displayName': (p['displayName'] as String?) ?? 'Spiller',
-      'email': (p['email'] as String?) ??
-          (p['emailLower'] as String?) ??
-          '',
+      if (email.isNotEmpty) 'email': email,
       if (p['avatar'] != null) 'avatar': p['avatar'],
       'addedAt': FieldValue.serverTimestamp(),
     }, SetOptions(merge: true));

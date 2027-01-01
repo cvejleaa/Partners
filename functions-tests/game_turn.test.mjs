@@ -679,3 +679,25 @@ test("exchangePushTargets — spil IKKE i gang (status 'over'), men med fuld " +
       pl: [{hd: [card]}, {hd: [card]}]}};
   assert.deepEqual(exchangePushTargets(before, after), []);
 });
+
+// ---- Oprydning og måling ved spil-slut (#52/#98/#109) ----
+
+const over = (before, after) => {
+  const ended = [];
+  return handleGameTurnUpdate({
+    before, after, code: "KODE",
+    pushToUser: async () => {},
+    markStale: async () => {},
+    onGameOver: async (g) => { ended.push(g); },
+  }).then(() => ended);
+};
+
+test("onGameOver — kaldes én gang, ved selve overgangen til 'over'", async () => {
+  const after = {status: "over", uids: [A, B, C, D], log: [1, 2]};
+  assert.deepEqual(await over({status: "playing"}, after), [after]);
+});
+
+test("onGameOver — ikke ved træk, og ikke ved senere skrivninger", async () => {
+  assert.deepEqual(await over({status: "playing"}, {status: "playing"}), []);
+  assert.deepEqual(await over({status: "over"}, {status: "over"}), []);
+});

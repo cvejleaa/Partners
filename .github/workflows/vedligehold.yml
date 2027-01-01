@@ -1,0 +1,50 @@
+name: Vedligehold (produktionsdata)
+
+# Engangs-scripts mod produktions-databasen. Startes KUN med knappen (Actions →
+# Vedligehold → Run workflow) og skriver intet, medmindre "skriv" er slået til.
+# Kør altid uden først, og læs tallene. Repoet er offentligt, og det er loggen
+# også: scripts herunder må kun skrive ANTAL ud, aldrig koder, navne eller uid.
+on:
+  workflow_dispatch:
+    inputs:
+      script:
+        description: "Hvad skal køres?"
+        type: choice
+        options:
+          - backfill_finished_at
+          - migrate_emails
+          - cleanup_presence
+          - count_abandoned
+      apply:
+        description: "Skriv i produktion (ellers kun tør-kørsel)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency: vedligehold
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm --prefix functions install
+      - name: Kør
+        env:
+          SA_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+          SCRIPT: ${{ inputs.script }}
+          APPLY: ${{ inputs.apply }}
+          GCLOUD_PROJECT: partners-8d4aa
+          GOOGLE_APPLICATION_CREDENTIALS: /home/runner/firebase-sa.json
+        run: |
+          trap 'rm -f "$GOOGLE_APPLICATION_CREDENTIALS"' EXIT
+          printf '%s' "$SA_JSON" > "$GOOGLE_APPLICATION_CREDENTIALS"
+          args=()
+          [ "$APPLY" = "true" ] && args=(--apply "--project=$GCLOUD_PROJECT")
+          node "functions/scripts/$SCRIPT.js" "${args[@]}"

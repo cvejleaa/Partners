@@ -68,7 +68,7 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
 
   Future<void> _addFriend(UserRef u) async {
     try {
-      await ref.read(friendsServiceProvider).addFriend(u.uid);
+      await ref.read(friendsServiceProvider).addFriend(u.uid, email: u.email);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(content: Text('${u.displayName} tilføjet som ven')),
@@ -142,8 +142,8 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
                   data: (friends) {
                     if (friends.isEmpty) {
                       return const _EmptyHint(
-                        text: 'Du har ingen venner endnu. Søg efter navn eller '
-                            'e-mail ovenfor for at tilføje nogen.',
+                        text: 'Du har ingen venner endnu. Søg på navn eller '
+                            'hele e-mailen ovenfor for at tilføje nogen.',
                       );
                     }
                     return ListView.builder(
@@ -169,7 +169,7 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
       onChanged: _onSearchChanged,
       style: const TextStyle(color: Colors.white),
       decoration: InputDecoration(
-        labelText: 'Søg på navn eller e-mail',
+        labelText: 'Søg på navn eller hele e-mailen',
         labelStyle: const TextStyle(color: Colors.white70),
         prefixIcon: const Icon(Icons.search, color: Colors.white70),
         suffixIcon: _searching
@@ -214,7 +214,8 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
       );
     }
     if (_results.isEmpty) {
-      return const _EmptyHint(text: 'Ingen brugere fundet.');
+      return const _EmptyHint(text: 'Ingen brugere fundet. Søger du på e-mail, '
+              'skal hele adressen skrives.');
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -246,7 +247,7 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
               style: const TextStyle(fontSize: 20)),
         ),
         title: Text(u.displayName),
-        subtitle: Text(u.email.isEmpty ? '—' : u.email),
+        subtitle: u.email.isEmpty ? null : Text(u.email),
         trailing: FilledButton.icon(
           style: FilledButton.styleFrom(
             backgroundColor: const Color(0xFF8B5E3C),
@@ -271,7 +272,7 @@ class _FriendsScreenState extends ConsumerState<FriendsScreen> {
               style: const TextStyle(fontSize: 20)),
         ),
         title: Text(f.displayName),
-        subtitle: Text(f.email.isEmpty ? '—' : f.email),
+        subtitle: f.email.isEmpty ? null : Text(f.email),
         trailing: IconButton(
           tooltip: 'Fjern ven',
           icon: const Icon(Icons.delete_outline),

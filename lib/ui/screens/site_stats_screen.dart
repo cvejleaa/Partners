@@ -24,8 +24,8 @@ class _SiteStatsScreenState extends ConsumerState<SiteStatsScreen> {
   /// Valgt variant-chip for TOPLISTERNE. null = "Alle". Site-tallene
   /// (_siteCard) er ALTID på tværs af varianter — captionen siger det.
   String? _vid;
-  int _liveGames = 0;
-  int _totalGames = 0;
+  int? _liveGames;
+  int? _totalGames;
   int _registeredPlayers = 0;
   double? _avgHands;
   bool _loading = true;
@@ -45,68 +45,15 @@ class _SiteStatsScreenState extends ConsumerState<SiteStatsScreen> {
 
   Future<void> _load() async {
     try {
-      // Forbrug: denne skærm er en OFFENTLIG rangliste (åbnes fra forsiden af
-      // alle brugere). Tidligere hentede vi HVERT eneste spil-dokument bare for
-      // at TÆLLE dem og udregne et gennemsnit — ét read pr. spil, ved hver
-      // åbning. Nu bruger vi Firestore aggregation-queries (count()/average()),
-      // der afregnes ~1 read pr. 1000 matchede dokumenter i stedet for ét pr.
-      // dokument.
-
-      // Live + igangværende (kun antal).
-      final liveAgg = await firestore
-          .collection('games')
-          .where('status', whereIn: ['lobby', 'playing'])
-          .count()
-          .get();
-      _liveGames = liveAgg.count ?? 0;
-
-      // Afsluttede spil — site-tallet skal KUN tælle rigtige spil, ikke
-      // AI-solospil. Alle mode:'ai'-spil er også status:'over', så online-
-      // antallet = (alle over) − (mode:'ai'). To ENKELT-felt-counts, så der ikke
-      // kræves et sammensat indeks.
-      final overCountAgg = await firestore
-          .collection('games')
-          .where('status', isEqualTo: 'over')
-          .count()
-          .get();
-      final int overCount = overCountAgg.count ?? 0;
-      final aiCountAgg = await firestore
-          .collection('games')
-          .where('mode', isEqualTo: 'ai')
-          .count()
-          .get();
-      final int aiCount = aiCountAgg.count ?? 0;
-      _totalGames = (overCount - aiCount).clamp(0, overCount);
-
-      // Gns. hænder (online-kun) via aggregat-subtraktion: sum(alle) − sum(AI),
-      // hvor sum = gns × antal. average() på indlejret felt kan i sjældne
-      // tilfælde fejle — det må ikke vælte skærmen, så det hentes defensivt.
-      _avgHands = null;
-      if (_totalGames > 0) {
-        try {
-          final avgAllAgg = await firestore
-              .collection('games')
-              .where('status', isEqualTo: 'over')
-              .aggregate(average('state.hn'))
-              .get();
-          final double? avgAll = avgAllAgg.getAverage('state.hn');
-          if (avgAll != null && aiCount == 0) {
-            _avgHands = avgAll;
-          } else if (avgAll != null) {
-            final avgAiAgg = await firestore
-                .collection('games')
-                .where('mode', isEqualTo: 'ai')
-                .aggregate(average('state.hn'))
-                .get();
-            final double? avgAi = avgAiAgg.getAverage('state.hn');
-            _avgHands = avgAi == null
-                ? avgAll // fallback: kan ikke trække AI fra → vis samlet gns.
-                : (avgAll * overCount - avgAi * aiCount) / _totalGames;
-          }
-        } catch (_) {
-          _avgHands = null; // gennemsnit udelades hvis aggregeringen fejler
-        }
-      }
+      // Serveren tæller (functions/index.js refreshSiteStats) og lægger tallene
+      // i ét dokument. Klienten må ikke selv tælle: det krævede, at enhver
+      // konto måtte liste alle spil (#66). Findes dokumentet ikke endnu, vises
+      // "–", indtil det næste spil oprettes eller slutter.
+      final Map<String, dynamic>? totals =
+          (await firestore.collection('config').doc('siteStats').get()).data();
+      _liveGames = (totals?['live'] as num?)?.toInt();
+      _totalGames = (totals?['finished'] as num?)?.toInt();
+      _avgHands = (totals?['avgHands'] as num?)?.toDouble();
 
       // Rangliste: læs KUN online-cachen (userStatsOnline) — AI-solospil er
       // ekskluderet der, så man ikke kan klatre ved at slå let AI.
@@ -143,21 +90,23 @@ class _SiteStatsScreenState extends ConsumerState<SiteStatsScreen> {
       // databeskyttelse. Det er samtidig den ENESTE, der kan gøre noget ved
       // det. Vurderingen er bevidst og står her, så den kan omgøres.
       //
-      // Koster ét gennemløb af `users`. Acceptabelt for en vennekreds og kun
-      // ved admins egen åbning — NAVNGIVET grænse, hvis brugertallet vokser.
+      // Tre tællinger i stedet for et gennemløb af alle profiler (#83).
+      // `fcmTokens > []` er "listen er ikke tom": Firestore sorterer den tomme
+      // liste først, og docs uden feltet er ikke med.
       if (isAdmin(FirebaseAuth.instance.currentUser)) {
-        final usersSnap = await firestore.collection('users').get();
-        int chose = 0;
-        int reachable = 0;
-        for (final d in usersSnap.docs) {
-          final m = d.data();
-          if (m['pushOn'] == true) chose++;
-          final t = m['fcmTokens'];
-          if (t is List && t.isNotEmpty) reachable++;
-        }
-        _pushProfiles = usersSnap.docs.length;
-        _pushChose = chose;
-        _pushReachable = reachable;
+        final users = firestore.collection('users');
+        final List<AggregateQuerySnapshot> counts =
+            await Future.wait(<Future<AggregateQuerySnapshot>>[
+          users.count().get(),
+          users.where('pushOn', isEqualTo: true).count().get(),
+          users
+              .where('fcmTokens', isGreaterThan: const <String>[])
+              .count()
+              .get(),
+        ]);
+        _pushProfiles = counts[0].count ?? 0;
+        _pushChose = counts[1].count ?? 0;
+        _pushReachable = counts[2].count ?? 0;
       }
 
       setState(() => _loading = false);
@@ -338,8 +287,8 @@ class _SiteStatsScreenState extends ConsumerState<SiteStatsScreen> {
             const Text('🌐 Hele siden',
                 style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
-            _row('Spil i gang nu', '$_liveGames'),
-            _row('Afsluttede spil (online)', '$_totalGames'),
+            _row('Spil i gang nu', '${_liveGames ?? '–'}'),
+            _row('Afsluttede spil (online)', '${_totalGames ?? '–'}'),
             _row('Registrerede spillere', '$_registeredPlayers'),
             if (_avgHands != null)
               _row('Gns. hænder pr. spil', _avgHands!.toStringAsFixed(1)),

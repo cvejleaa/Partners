@@ -14,22 +14,22 @@
     ],
     "headers": [
       {
-        "comment": "Flutter web's main.dart.js og flutter_bootstrap.js har SAMME filnavn på tværs af builds — derfor må de IKKE caches immutable; ellers serverer browseren gammelt JS efter en deploy. Vi tager dem ud før den generelle js-cache.",
+        "comment": "Flutter web's main.dart.js og flutter_bootstrap.js har SAMME filnavn på tværs af builds — derfor må de IKKE caches immutable; ellers serverer browseren gammelt JS efter en deploy. 'no-cache' (uden no-store, #95) lader browseren gemme filen, men spørge hver gang (ETag), så et uændret bundt ikke hentes igen. Vi tager dem ud før den generelle js-cache.",
         "source": "**/main.dart.js",
         "headers": [
-          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+          { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
         ]
       },
       {
         "source": "**/flutter_bootstrap.js",
         "headers": [
-          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+          { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
         ]
       },
       {
         "source": "**/flutter.js",
         "headers": [
-          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+          { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
         ]
       },
       {
@@ -41,7 +41,7 @@
       {
         "source": "/manifest.json",
         "headers": [
-          { "key": "Cache-Control", "value": "no-cache, no-store, must-revalidate" }
+          { "key": "Cache-Control", "value": "no-cache, must-revalidate" }
         ]
       },
       {

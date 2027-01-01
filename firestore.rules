@@ -27,9 +27,23 @@ service cloud.firestore {
 
     // Brugerprofiler. Læsbar af alle indloggede (så venne-søgning kan finde
     // dem). Skrivbar kun af ejeren selv.
+    //
+    // INGEN e-mail her (#67): profilen kan læses af enhver indlogget konto, så
+    // en e-mail i den er en e-mail, alle kan høste. Den slås op i emailIndex
+    // nedenfor. Et gammelt doc, der endnu bærer feltet, må stadig skrives
+    // (fx push-token) og må få det fjernet — men ingen kan SÆTTE det igen.
     match /users/{uid} {
+      function noNewEmail() {
+        let old = resource == null ? {} : resource.data;
+        return request.resource.data.get('email', null)
+                 in [null, old.get('email', null)]
+            && request.resource.data.get('emailLower', null)
+                 in [null, old.get('emailLower', null)];
+      }
       allow read: if isSignedIn();
-      allow write: if isSignedIn() && request.auth.uid == uid;
+      allow create, update: if isSignedIn() && request.auth.uid == uid
+        && noNewEmail();
+      allow delete: if isSignedIn() && request.auth.uid == uid;
 
       // Venneliste — den lokale kopi af hvem en bruger har som ven.
       // Læses og skrives kun af ejeren.
@@ -54,6 +68,23 @@ service cloud.firestore {
         allow update: if isSignedIn() && request.auth.uid == uid;
         allow delete: if isSignedIn() && request.auth.uid == uid;
       }
+    }
+
+    // E-mail → uid (#67). Doc-id'et ER e-mailen med små bogstaver. Man kan
+    // kun slå en adresse op, man allerede kender (get) — aldrig liste dem.
+    // Kun kontoen med netop den adresse i sit login-token kan pege den på sig
+    // selv, så ingen kan kapre en andens invitationer.
+    match /emailIndex/{email} {
+      function isMyEmail() {
+        return isSignedIn()
+          && request.auth.token.get('email', '').lower() == email;
+      }
+      allow get: if isSignedIn();
+      allow list: if false;
+      allow create, update: if isMyEmail()
+        && request.resource.data.keys().hasOnly(['uid'])
+        && request.resource.data.get('uid', '') == request.auth.uid;
+      allow delete: if isMyEmail();
     }
 
     // Spil.
@@ -205,7 +236,25 @@ service cloud.firestore {
                 && request.resource.data.uids[2] == request.resource.data.uids[0]
                 && request.resource.data.uids[3] == request.resource.data.uids[1]);
       }
-      allow read: if isSignedIn();
+      // Loft på loggen (#107/#20/#13): dokumentet må højst fylde 1 MiB, og hele
+      // doc'et sendes til alle lyttere ved hver ændring. Et normalt spil har
+      // 150-500 poster; 3000 nås aldrig ved ægte spil (~130-300 B pr. post →
+      // under 1 MiB), men stopper en klient, der puster loggen op.
+      function logWithinLimit() {
+        let log = request.resource.data.get('log', []);
+        return log is list && log.size() <= 3000;
+      }
+      // ÉT spil må alle indloggede slå op (man skal kunne tiltræde med en
+      // kode, før man er medlem). LISTE må man kun sine egne (#66): ellers
+      // kunne enhver konto hente alle spilleres navne og fulde spilhistorik.
+      // Både 'members' (Mine spil) og 'uids' (statistikken) — klienten har en
+      // forespørgsel på hver. Admin lister alt ved "genberegn alt". Site-
+      // tallene læses fra config/siteStats, som serveren skriver.
+      allow get: if isSignedIn();
+      allow list: if isSignedIn() && (
+        request.auth.uid in resource.data.members
+        || request.auth.uid in resource.data.uids
+        || isAdmin());
       // Oprettelse: kun med sig selv som vært, som eneste medlem og som
       // eneste besatte plads. (Status er bevidst fri: online-spil oprettes
       // som 'lobby', mens et færdigspillet AI-solospil gemmes direkte som
@@ -214,7 +263,8 @@ service cloud.firestore {
         && request.resource.data.hostUid == request.auth.uid
         && request.resource.data.get('members', []).hasOnly([request.auth.uid])
         && request.resource.data.get('uids', [])
-            .hasOnly([request.auth.uid, null]);
+            .hasOnly([request.auth.uid, null])
+        && logWithinLimit();
       // Adgangsporten: et SÆDE i spillet, eller en åben lobby (så man kan
       // tage plads), eller den snævre seen-undtagelse for en inviteret, der
       // aldrig satte sig. At stå i 'members' er IKKE længere nok til at
@@ -242,6 +292,7 @@ service cloud.firestore {
             || request.resource.data.get('status', '') == 'over')
         && variantUnchangedOrHost()
         && duoSeatsMirrored()
+        && logWithinLimit()
         && (
           selfSeated() ||
           // .get() også her: husets konvention i denne fil er, at et doc uden

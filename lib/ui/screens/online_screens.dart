@@ -11,6 +11,7 @@ import '../../online/friends_service.dart';
 import '../../online/game_delete.dart';
 import '../../online/lobby_seats.dart';
 import '../../online/online_service.dart';
+import '../../online/presence_heartbeat.dart';
 import '../../state/card_rules_controller.dart';
 import '../../state/settings_controller.dart';
 import '../../state/variant_card_rules_controller.dart';
@@ -635,7 +636,7 @@ class LobbyScreen extends ConsumerStatefulWidget {
 }
 
 class _LobbyScreenState extends ConsumerState<LobbyScreen> {
-  Timer? _heartbeat;
+  late final PresenceHeartbeat _heartbeat;
   bool _navigatedToGame = false;
 
   String get code => widget.code;
@@ -644,17 +645,15 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
   void initState() {
     super.initState();
     final svc = ref.read(onlineServiceProvider);
-    // ignore: discarded_futures
-    svc.heartbeat(code);
-    _heartbeat = Timer.periodic(kPresenceInterval, (_) {
-      // ignore: discarded_futures
-      svc.heartbeat(code);
-    });
+    // Serveren bruger stemplet, når spillet starter: den, der sidder klar her,
+    // skal ikke have en "vælg dit byttekort"-push.
+    _heartbeat = PresenceHeartbeat(beat: () => unawaited(svc.heartbeat(code)))
+      ..start();
   }
 
   @override
   void dispose() {
-    _heartbeat?.cancel();
+    _heartbeat.dispose();
     super.dispose();
   }
 
@@ -694,9 +693,11 @@ class _LobbyScreenState extends ConsumerState<LobbyScreen> {
           final d = doc.data();
           if (d == null) {
             // Samme regel som spilskærmen: kun serverens svar tæller.
-            return doc.metadata.isFromCache
-                ? const Center(child: CircularProgressIndicator())
-                : const GameDeletedView();
+            if (doc.metadata.isFromCache) {
+              return const Center(child: CircularProgressIndicator());
+            }
+            _heartbeat.end();
+            return const GameDeletedView();
           }
           if (d['status'] == 'playing' && !_navigatedToGame) {
             _navigatedToGame = true;
@@ -1113,7 +1114,7 @@ class _NewGameDialogState extends ConsumerState<_NewGameDialog> {
                         return CheckboxListTile(
                           value: picked,
                           title: Text(f.displayName),
-                          subtitle: Text(f.email.isEmpty ? '—' : f.email),
+                          subtitle: f.email.isEmpty ? null : Text(f.email),
                           onChanged: (v) {
                             setState(() {
                               if (v == true) {

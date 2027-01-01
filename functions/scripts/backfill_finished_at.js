@@ -52,7 +52,8 @@ const PROJECT_ARG = process.argv.find((a) => a.startsWith("--project="));
 const PAGE_SIZE = 500;
 
 async function main() {
-  initializeApp();
+  initializeApp(process.env.GCLOUD_PROJECT ?
+    {projectId: process.env.GCLOUD_PROJECT} : undefined);
   const db = getFirestore("partners");
 
   if (APPLY) {
@@ -98,10 +99,15 @@ async function main() {
     return;
   }
 
-  console.log("\nRamte spil (kode → foreslået finishedAt fra updateTime):");
-  for (const d of missing) {
-    const fallback = d.updateTime ? d.updateTime.toDate().toISOString() : "?";
-    console.log(`  ${d.id} → ${fallback}`);
+  // Koder kun lokalt: GitHub Actions-loggen er offentlig (vedligehold.yml).
+  if (process.env.GITHUB_ACTIONS) {
+    const days = missing.map((d) => d.updateTime.toDate().toISOString().slice(0, 10)).sort();
+    console.log(`Foreslåede datoer: ${days[0]} til ${days[days.length - 1]}`);
+  } else {
+    console.log("\nRamte spil (kode → foreslået finishedAt fra updateTime):");
+    for (const d of missing) {
+      console.log(`  ${d.id} → ${d.updateTime.toDate().toISOString()}`);
+    }
   }
 
   if (!APPLY) {
@@ -122,7 +128,7 @@ async function main() {
       ok++;
     } catch (e) {
       failed++;
-      console.error(`  FEJL ved ${d.id}: ${e.message}`);
+      console.error(`  FEJL (${e.code || "ukendt"})`);
     }
   }
   console.log(`\nFærdig: ${ok} rettet, ${failed} fejlede.`);
