@@ -188,8 +188,10 @@ void main() {
     final ProviderSubscription<Object?> a =
         c.listen(gameStreamProvider('X'), (_, __) {});
     final ProviderSubscription<Object?> b = c.listen(myGamesProvider, (_, __) {});
-    await t.pump();
-    await t.pump();
+    for (int i = 0; i < 5; i++) {
+      await t.pump();
+    }
+    expect(c.read(gameStreamProvider('X')).hasValue, isTrue);
     expect(<int>[games, mine], <int>[1, 1]);
     a.close();
     b.close();
@@ -216,7 +218,8 @@ class _User extends Fake implements User {
 }
 
 class _Counting extends _Svc {
-  _Counting(super.db, {required this.onGame, required this.onMine});
+  _Counting(this.db, {required this.onGame, required this.onMine}) : super(db);
+  final FirebaseFirestore db;
   final void Function(int) onGame;
   final void Function(int) onMine;
 
@@ -232,9 +235,12 @@ class _Counting extends _Svc {
     return c.stream;
   }
 
+  Future<DocumentSnapshot<Map<String, dynamic>>> _snap(String code) =>
+      db.doc('games/$code').get();
+
   @override
   Stream<DocumentSnapshot<Map<String, dynamic>>> watch(String code) =>
-      _count(onGame, super.watch(code).first);
+      _count(onGame, _snap(code));
   @override
   Stream<List<GameSummary>> myGamesFor(String uid) =>
       _count(onMine, Future<List<GameSummary>>.value(<GameSummary>[]));
