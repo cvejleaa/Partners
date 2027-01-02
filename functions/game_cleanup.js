@@ -12,8 +12,15 @@ const {gameSizeLogFields} = require("./site_totals");
 function gameCleanup({db, logger, refreshSiteStats}) {
   // Presence er en subcollection, og Firestore sletter ikke subcollections
   // sammen med dokumentet — uden dette lå stemplerne for evigt (#52/#109).
-  const clearPresence = (code) =>
-    db.recursiveDelete(db.collection("games").doc(code).collection("presence"));
+  // Højst én side: der er ét stempel pr. person, der har åbnet spillet.
+  const clearPresence = async (code) => {
+    const stamps = await db.collection("games").doc(code)
+      .collection("presence").limit(400).get();
+    if (stamps.empty) return;
+    const batch = db.batch();
+    stamps.docs.forEach((d) => batch.delete(d.ref));
+    await batch.commit();
+  };
 
   // allSettled: oprydning og tal er uafhængige, og en fejl i den ene må ikke
   // koste den anden. Fejl logges uden spil-kode (se push_log.js).

@@ -8,13 +8,26 @@ function setup({deleteFails = false} = {}) {
     path,
     doc: (id) => ref(`${path}/${id}`),
     collection: (id) => ref(`${path}/${id}`),
+    limit: () => ref(path),
+    get: async () => {
+      const docs = ["a", "b"].map((u) => ({ref: {path: `${path}/${u}`}}));
+      return {docs, empty: false};
+    },
   });
   const cleanup = pkg.gameCleanup({
     db: {
       collection: ref,
-      recursiveDelete: async (r) => {
-        seen.deleted.push(r.path);
-        if (deleteFails) throw Object.assign(new Error("games/KODE"), {code: 7});
+      batch: () => {
+        const paths = [];
+        return {
+          delete: (r) => paths.push(r.path),
+          commit: async () => {
+            if (deleteFails) {
+              throw Object.assign(new Error("games/KODE"), {code: 7});
+            }
+            seen.deleted.push(...paths);
+          },
+        };
       },
     },
     logger: {
@@ -31,7 +44,7 @@ test("slettet og afsluttet spil: presence ryddes, og tallene genberegnes", async
     (c) => c.onOver("KODE", {log: [1]})]) {
     const {cleanup, seen} = setup();
     await run(cleanup);
-    assert.deepEqual(seen.deleted, ["games/KODE/presence"]);
+    assert.deepEqual(seen.deleted, ["games/KODE/presence/a", "games/KODE/presence/b"]);
     assert.equal(seen.stats, 1);
   }
 });
