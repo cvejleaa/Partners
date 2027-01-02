@@ -8,7 +8,8 @@
 // Spørger på STEMPLERNE (collectionGroup), ikke på spillene: første udgave gik
 // gennem games.listDocuments() og skrev "Slettet.", mens hundredvis stod
 // tilbage (målt i produktion 2/1 2027: 501, 389, 347 i tre kørsler i træk).
-// Derfor tælles der også EFTER, og rester er en fejl.
+// Årsagen er ikke bevist. Derfor tælles der også EFTER, og rester er en fejl —
+// dog kan et enkelt stempel komme fra en gammel fane; så kør igen.
 const {openDb, fail} = require("./_guard");
 
 const BATCH = 400;
