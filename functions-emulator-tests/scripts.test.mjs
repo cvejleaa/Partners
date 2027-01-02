@@ -71,6 +71,16 @@ test("cleanup_presence: ALT ryddes, også over flere batches", async () => {
   assert.equal((await db.collectionGroup("presence").count().get()).data().count, 0);
 });
 
+test("cleanup_presence: sletter databasen ikke, siger scriptet det højt", async () => {
+  // Præcis fejlen fra produktion: "Slettet.", mens alt stod der endnu.
+  await db.doc("games/VÆK/presence/u").set({t: Timestamp.now()});
+  const sabotage = fileURLToPath(new URL("no_commit.cjs", import.meta.url));
+  const r = run("cleanup_presence", APPLY,
+      {NODE_OPTIONS: `--require=${sabotage}`});
+  assert.match(r.out, /Tilbage: 1\./);
+  assert.equal(r.status, 1);
+});
+
 test("spil-slut/-slet rydder spillets egne stempler — ikke naboens", async () => {
   const {gameCleanup} = req("./game_cleanup.js");
   for (const g of ["A", "B"]) {
