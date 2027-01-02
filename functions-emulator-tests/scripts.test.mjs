@@ -57,6 +57,33 @@ test("cleanup_presence: kun slettede og afsluttede spil", async () => {
   assert.equal(await get("games/VÆK/presence/u"), undefined);
 });
 
+test("cleanup_presence: ALT ryddes, også over flere batches", async () => {
+  const writer = db.bulkWriter();
+  for (let i = 0; i < 450; i++) {
+    for (const u of ["u1", "u2"]) {
+      writer.set(db.doc(`games/G${i}/presence/${u}`), {t: Timestamp.now()});
+    }
+  }
+  await writer.close();
+  const r = run("cleanup_presence", APPLY);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /Slettet: 900\. Tilbage: 0\./);
+  assert.equal((await db.collectionGroup("presence").count().get()).data().count, 0);
+});
+
+test("spil-slut/-slet rydder spillets egne stempler — ikke naboens", async () => {
+  const {gameCleanup} = req("./game_cleanup.js");
+  for (const g of ["A", "B"]) {
+    await db.doc(`games/${g}/presence/u`).set({t: Timestamp.now()});
+  }
+  const errors = [];
+  await gameCleanup({db, refreshSiteStats: async () => {},
+    logger: {info() {}, error: (...a) => errors.push(a)}}).onDeleted("A");
+  assert.deepEqual(errors, []);
+  assert.equal(await get("games/A/presence/u"), undefined);
+  assert.ok(await get("games/B/presence/u"));
+});
+
 test("migrate_emails: login-kontoen er sandheden, og loggen er ren", async () => {
   await auth.createUser({uid: "anna", email: "Anna@x.dk"});
   await auth.createUser({uid: "snyd", email: "snyd@x.dk"});
